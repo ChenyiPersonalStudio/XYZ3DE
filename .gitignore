@@ -1,0 +1,30 @@
+# Build artifacts
+/out/
+/build/
+/dist/
+*.apk
+*.idsig
+
+# Signing keys — never commit
+/keystore.jks
+*.jks
+*.keystore
+
+# Local SDK / IDE
+local.properties
+.gradle/
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+
+# Logs / temp
+*.log
+.tmp/
+
+# Downloaded at test time (Robolectric android-all)
+android-all-*.jar
+
+# Video/audio masters are not part of the source tree
+promo/*.mp4
+promo/*.wav

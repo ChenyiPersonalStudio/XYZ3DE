@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: JVM tests (28 classes / 2274 assertions)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/cache@v4
+        with:
+          path: build/android-all-14-robolectric-10818077.jar
+          key: android-all-14-robolectric-10818077-v1
+      - name: Run tests
+        run: bash run_tests.sh
+
+  build-apk:
+    name: Build APK (Android SDK)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - name: Install platform and build-tools
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-34" "build-tools;34.0.0"
+      - name: Build APK
+        run: OUT_DIR=dist bash build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xyz3d-apk
+          path: dist/*.apk
+          if-no-files-found: error
