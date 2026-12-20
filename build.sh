@@ -32,9 +32,16 @@ fi
 MODE=""
 if [ -n "$SDK" ]; then
   MODE="sdk"
-  BT="$(ls -d "$SDK"/build-tools/* 2>/dev/null | sort -V | tail -1 || true)"
+  # Pick the newest build-tools that actually ships aapt + d8 + apksigner.
+  # (Recent SDKs can install a newer build-tools that no longer contains aapt.)
+  BT=""
+  for d in $(ls -d "$SDK"/build-tools/* 2>/dev/null | sort -V); do
+    if [ -x "$d/aapt" ] && [ -x "$d/zipalign" ] && [ -f "$d/lib/d8.jar" ] && [ -f "$d/lib/apksigner.jar" ]; then
+      BT="$d"
+    fi
+  done
   PLATFORM_JAR="$(ls -d "$SDK"/platforms/android-*/android.jar 2>/dev/null | sort -V | tail -1 || true)"
-  [ -n "$BT" ] && [ -d "$BT" ] || { echo "ERROR: no build-tools under $SDK/build-tools/"; exit 1; }
+  [ -n "$BT" ] && [ -d "$BT" ] || { echo "ERROR: no usable build-tools under $SDK/build-tools/ (need aapt, zipalign, lib/d8.jar, lib/apksigner.jar)"; exit 1; }
   [ -n "$PLATFORM_JAR" ] && [ -f "$PLATFORM_JAR" ] || { echo "ERROR: no platforms/android-*/android.jar under $SDK"; exit 1; }
   BUILD="${BUILD_DIR:-$ROOT/build/apk}"
   ANDROID_JAR="${ANDROID_JAR:-$PLATFORM_JAR}"
