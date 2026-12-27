@@ -29,6 +29,11 @@ public final class Mesh {
     /** CPU 侧原始数据：建模模式要拿它焊接成可编辑网格 */
     private final float[] cpuVertices;
     private final short[] cpuIndices;
+    /**
+     * 动态更新用的直接缓冲区（v0.16，仅 updateInterleaved 过的网格才分配）：
+     * 复用同一块 direct buffer 做 glBufferSubData，避免播放骨骼动画时每帧 new 一块直接内存。
+     */
+    private FloatBuffer staging;
 
     private Mesh(int vertexArray, int vertexBuffer, int indexBuffer, int uvBuffer, int indexCount,
                  float[] cpuVertices, short[] cpuIndices) {
@@ -154,6 +159,35 @@ public final class Mesh {
         return create(interleaved, idx, uvs);
     }
 
+    /**
+     * 原地更新交错顶点（v0.16 动态 VBO 蒙皮用）：只替换位置/法线 VBO，不重建 VAO/VBO/EBO，索引与 UV 缓冲不动。
+     *
+     * vertices 每顶点 6 float（位置 + 法线），长度必须与创建时完全一致（= 现有顶点数 × 6）；
+     * 长度不一致（含 null）直接返回 false，VBO 与 cpuVertices 都不动。
+     * 成功时用 glBufferSubData 更新 GPU 顶点缓冲，并把新数据拷进 cpuVertices（建模侧读到的也是最新值），返回 true。
+     * 必须在 GL 线程调用；只用 glBufferSubData，不改变 create / createSequential / cube / plane 的行为。
+     */
+    public boolean updateInterleaved(float[] vertices) {
+        if (vertices == null || cpuVertices == null || vertices.length != cpuVertices.length) return false;
+        // 复用 direct buffer（首次更新时才分配；大小只与顶点数有关，长度已校验一致）
+        FloatBuffer fb = staging;
+        if (fb == null || fb.capacity() < vertices.length) {
+            fb = ByteBuffer.allocateDirect(vertices.length * 4)
+                    .order(ByteOrder.nativeOrder())
+                    .asFloatBuffer();
+            staging = fb;
+        }
+        fb.clear();
+        fb.put(vertices);
+        fb.position(0);
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vertexBuffer);
+        GLES30.glBufferSubData(GLES30.GL_ARRAY_BUFFER, 0, vertices.length * 4, fb);
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0);
+        // GPU 更新成功后再同步 CPU 副本：中途抛异常时两边仍保持一致（旧数据）
+        System.arraycopy(vertices, 0, cpuVertices, 0, vertices.length);
+        return true;
+    }
+
     public void draw() {
         GLES30.glBindVertexArray(vertexArray);
         GLES30.glDrawElements(GLES30.GL_TRIANGLES, indexCount, GLES30.GL_UNSIGNED_SHORT, 0);
@@ -166,6 +200,7 @@ public final class Mesh {
         GLES30.glDeleteBuffers(1, new int[]{vertexBuffer}, 0);
         GLES30.glDeleteBuffers(1, new int[]{indexBuffer}, 0);
         if (uvBuffer != 0) GLES30.glDeleteBuffers(1, new int[]{uvBuffer}, 0);
+        staging = null; // 动态更新的直接缓冲也一起放掉
     }
 
     /* ---------------------------------------------------------------- 内置几何体 */

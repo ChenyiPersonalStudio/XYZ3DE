@@ -86,6 +86,12 @@ public final class EditorRenderer implements GLSurfaceView.Renderer {
     public volatile boolean hideOverlay;
     /** 骨骼轨道时隐藏三轴手柄（v0.14）：拖动是旋转骨骼，不是移动物体，别让手柄误导 */
     public volatile boolean hideGizmo;
+    /**
+     * 当前选中骨骼下标（v0.16）：骨骼叠加层据此把选中的那根画成荧光绿大圆点；
+     * EditorView 在选中物体/选骨/切轨道/绑定骨架时通过 setSelectedBoneIndex 同步。
+     * 越界或 <0 按"无选中"处理（全部灰白），所以没有骨架时填 -1 也安全。
+     */
+    public volatile int selectedBoneIndex = 0;
     /** 实时帧率（v0.14.1）：指数滑动平均，编辑器顶栏显示用；只统计屏幕渲染，不含导出离屏帧 */
     private volatile float fps;
     private long lastFrameUptime;
@@ -124,12 +130,29 @@ public final class EditorRenderer implements GLSurfaceView.Renderer {
     private static final int TEXTURE_UNIT = 3;
     private final Map<Long, TexEntry> textures = new HashMap<Long, TexEntry>();
 
-    /** 自定义网格的 GPU 缓存（v0.14：v0.14 起还会按 rigPoseVersion 判断蒙皮姿态是否变化） */
+    /**
+     * 自定义网格的 GPU 缓存（v0.16 动态 VBO 蒙皮）。
+     *
+     * 缓存键（rest 侧）= rest 网格身份 + meshVersion + 拓扑/顶点数/UV 布局；
+     * 另外记录 GPU 里实际写入的源拓扑与姿态，用来判断"只换顶点位置"还是"必须重建"。
+     * 注意：o.skinnedMesh 每次 deform 都是新对象，绝不能用它的引用当缓存键（改用 rigPoseVersion）。
+     */
     private static final class CustomEntry {
-        MeshData data;
-        int version;
-        /** 建这份 GPU 网格时的 SceneObject.rigPoseVersion（无骨架物体恒 0） */
+        /** 建/更新时对应的 rest 网格（o.mesh 身份）与版本 */
+        MeshData rest;
+        int restVersion;
+        /** rest 网格拓扑：顶点数 / 索引数（tri.length）/ UV 数组身份 */
+        int restVertexCount;
+        int restIndexCount;
+        float[] restUv;
+        /** 实际写进 GPU 的源拓扑（有蒙皮时是 skinnedMesh 的顶点数/索引数/UV；正常与 rest 相同） */
+        int topoVertexCount;
+        int topoIndexCount;
+        float[] topoUv;
+        /** 最近一次上传到 GPU 的 SceneObject.rigPoseVersion（无骨架恒 0） */
         int poseVersion;
+        /** 最近一次上传的顶点是否来自蒙皮结果（false = rest 网格） */
+        boolean skinned;
         Mesh mesh;
     }
 
@@ -646,9 +669,14 @@ public final class EditorRenderer implements GLSurfaceView.Renderer {
         return Math.max(0.9f, camera.distanceForAspect(viewH == 0 ? 1f : (float) viewW / (float) viewH) * 0.16f);
     }
 
-    /** 隐藏 / 恢复辅助层（手柄 + 建模叠加层）。导出视频/当前帧前置 true，导出完置回 false */
+    /** 隐藏 / 恢复辅助层（手柄 + 骨骼/建模叠加层）。导出视频/当前帧前置 true，导出完置回 false */
     public void setOverlayHidden(boolean hide) {
         hideOverlay = hide;
+    }
+
+    /** 同步当前选中骨骼下标（v0.16）；EditorView 在选中变化时调用，叠加层越界按无选中处理 */
+    public void setSelectedBoneIndex(int index) {
+        selectedBoneIndex = index;
     }
 
     /** 当前实时帧率（0 = 还没测到）；编辑器顶栏 FPS 显示用 */
@@ -923,9 +951,10 @@ public final class EditorRenderer implements GLSurfaceView.Renderer {
     }
 
     /**
-     * 画一帧场景内容：地面网格、物体（阴影 + 贴图 + 程序化材质）、选中手柄、建模叠加层。
+     * 画一帧场景内容：地面网格、物体（阴影 + 贴图 + 程序化材质）、选中手柄、骨骼叠加层、建模叠加层。
      * 屏幕路径与离屏导出共用；调用前必须已绑定目标 framebuffer、设好视口并清过屏。
-     * hideOverlay 为 true 时跳过手柄和叠加层（导出视频/当前帧不要辅助线）。
+     * hideOverlay 为 true 时跳过手柄和叠加层（导出视频/当前帧不要辅助线，骨骼也不画）。
+     * 骨骼叠加层（v0.16）与建模叠加层互斥：建模子模式下只画建模叠加层；其余模式选中带骨架物体时画骨链。
      */
     private void drawSceneContents(Mat4 vp, Vec3 eye, Vec3 viewForward, Frustum frustum, boolean shadowOn) {
         // 网格
@@ -977,6 +1006,13 @@ public final class EditorRenderer implements GLSurfaceView.Renderer {
                     .mul(Mat4.scale(new Vec3(thick, len, thick))), AXIS_Y_COLOR, 0, 0, 1f);
             drawMesh(cubeMesh, Mat4.translation(new Vec3(p.x, p.y, p.z + len * 0.5f))
                     .mul(Mat4.scale(new Vec3(thick, thick, len))), AXIS_Z_COLOR, 0, 0, 1f);
+        }
+
+        // 骨骼叠加层（v0.16）：只在非建模子模式、选中带骨架（且可编辑网格）物体时画；hideOverlay 时不画（导出不带）。
+        // 独立于建模叠加层调用：编辑网格时让位给建模线框/顶点，互不干扰；画在最后（建模叠加层仍是最后）。
+        if (!hideOverlay && !editState.inEditMode() && sel != null && sel.mesh != null
+                && sel.rig != null && !sel.rig.bones.isEmpty()) {
+            overlay.drawBones(vp, sel, selectedBoneIndex, density);
         }
 
         // 建模叠加层（hideOverlay 时不画；契约要求永远最后画）
@@ -1233,27 +1269,82 @@ public final class EditorRenderer implements GLSurfaceView.Renderer {
     }
 
     /**
-     * 按 (源 MeshData 身份, meshVersion, rigPoseVersion) 缓存每物体一份的 GPU 网格。
+     * 每物体一份的 GPU 网格缓存（v0.16 动态 VBO 蒙皮）。
      *
-     * v0.14：有骨架（o.rig != null）且蒙皮结果已刷新（o.skinnedMesh 非空且顶点数 > 0）时，
-     * 用 o.skinnedMesh 作为源（位置 = 蒙皮后，tri/uv 与 rest 网格同一份，由 Skeleton.deform 复用）；
-     * 否则用 rest 网格 o.mesh。缓存键加上 rigPoseVersion：姿态每变一次就重建一次，
-     * 重建前先释放旧的 GPU 网格，避免播放/拖时间轴时每帧泄漏 VBO。
-     * 无骨架物体：src == o.mesh、rigPoseVersion 恒 0，行为与 v0.13 完全一致。
+     * 缓存键 = rest 网格身份(o.mesh) + meshVersion + 拓扑/顶点数/UV 布局（rest 三样 + 实际写入的源拓扑）。
+     *  - rest 网格身份 / meshVersion / 拓扑 / UV 变了：重建；重建前先 dispose 旧 GPU 网格，不泄漏。
+     *  - 有骨架（o.rig != null）且蒙皮结果已刷新（o.skinnedMesh 非空且顶点数 > 0）：源 = o.skinnedMesh
+     *    （位置 = 当前姿态；tri/uv 由 Skeleton.deform 复用 rest，拓扑不变）。只有 rigPoseVersion 变化时
+     *    走 updateInterleaved(EditMesh.interleave(o.skinnedMesh)) 原地更新 VBO：不重建、不 dispose、不泄漏，
+     *    法线随蒙皮后的位置在 interleave 里重算（平面着色）。o.skinnedMesh 每次 deform 都是新对象，
+     *    所以不能拿它的引用当缓存键，改用 rigPoseVersion。
+     *  - 无骨架物体：源 = rest 网格，缓存命中直接返回，不重传 VBO，行为与旧版一致。
+     *  - 骨架刚移除 / 蒙皮结果暂时为空 / 姿态版本对不上但拓扑没变：同样用 updateInterleaved 换成当前源
+     *    （如 rest 位置），仍不重建；只有拓扑对不上或更新失败才落到重建。
+     *  - 建/更新失败（网格异常/GL 异常）返回 null，不往外抛；同一状态建失败后不每帧重试。
      */
     private Mesh customMesh(SceneObject o) {
-        MeshData src = (o.rig != null && o.skinnedMesh != null && o.skinnedMesh.vertexCount() > 0)
-                ? o.skinnedMesh : o.mesh;
+        if (o == null) return null;
+        MeshData rest = o.mesh;
         Integer key = Integer.valueOf(o.id);
         CustomEntry e = customs.get(key);
-        if (e != null && e.data == src && e.version == o.meshVersion && e.poseVersion == o.rigPoseVersion) {
-            return e.mesh;
+
+        // 没有 rest 网格（调用方本应先判 o.mesh != null）：释放旧缓存兜底
+        if (rest == null) {
+            if (e != null) {
+                if (e.mesh != null) {
+                    try {
+                        e.mesh.dispose();
+                    } catch (Throwable ignored) {
+                        // 上下文异常时忽略
+                    }
+                }
+                customs.remove(key);
+            }
+            return null;
         }
+
+        // 当前应显示的源：有骨架且蒙皮结果已刷新 → 蒙皮网格；否则 rest（与 v0.14 数据源规则一致）
+        boolean skinned = o.rig != null && o.skinnedMesh != null && o.skinnedMesh.vertexCount() > 0;
+        MeshData src = skinned ? o.skinnedMesh : rest;
+
+        // 1) rest 缓存键：rest 身份 + meshVersion + 拓扑/顶点数/UV 布局
+        boolean restKeySame = e != null
+                && e.rest == rest
+                && e.restVersion == o.meshVersion
+                && e.restVertexCount == rest.vertexCount()
+                && e.restIndexCount == rest.tri.length
+                && e.restUv == rest.uv;
+
+        if (restKeySame) {
+            boolean topoSame = e.topoVertexCount == src.vertexCount()
+                    && e.topoIndexCount == src.tri.length
+                    && e.topoUv == src.uv;
+            // 状态没变：直接返回（上次建失败 e.mesh == null 时也直接返回 null，不每帧重试）
+            if (topoSame && e.skinned == skinned && e.poseVersion == o.rigPoseVersion) {
+                return e.mesh;
+            }
+            // 仅姿态/蒙皮可用性变化、拓扑没变：原地更新 VBO，不重建不 dispose
+            if (topoSame && e.mesh != null) {
+                try {
+                    float[] verts = EditMesh.interleave(src);
+                    if (e.mesh.updateInterleaved(verts)) {
+                        e.skinned = skinned;
+                        e.poseVersion = o.rigPoseVersion;
+                        return e.mesh;
+                    }
+                } catch (Throwable ignored) {
+                    // 更新失败（长度对不上 / GL 异常）→ 落到重建；旧网格在重建前释放
+                }
+            }
+            // 拓扑变了 / 更新失败 / 之前建失败：重建
+        }
+
+        // 2) 重建（rest 键变了，或拓扑对不上 / 更新失败）
         if (e == null) {
             e = new CustomEntry();
             customs.put(key, e);
         }
-        // 重建前释放旧 GPU 网格（try/catch 兜住：旧资源释放失败不影响重建）
         if (e.mesh != null) {
             try {
                 e.mesh.dispose();
@@ -1261,17 +1352,23 @@ public final class EditorRenderer implements GLSurfaceView.Renderer {
                 // 忽略释放异常；下面会新建一份
             }
         }
-        e.data = src;
-        e.version = o.meshVersion;
-        e.poseVersion = o.rigPoseVersion;
         e.mesh = null;
-        if (src == null) return null;
+        e.rest = rest;
+        e.restVersion = o.meshVersion;
+        e.restVertexCount = rest.vertexCount();
+        e.restIndexCount = rest.tri.length;
+        e.restUv = rest.uv;
+        e.topoVertexCount = src.vertexCount();
+        e.topoIndexCount = src.tri.length;
+        e.topoUv = src.uv;
+        e.skinned = skinned;
+        e.poseVersion = o.rigPoseVersion;
         try {
             // 带 UV 的导入网格把每角 uv 一起传上去（attribute 2）；uv 为 null 时等价旧行为。
             // 蒙皮只改位置，法线由 interleave 按蒙皮后的位置重算（平面着色，棱角正确）
             e.mesh = Mesh.createSequential(EditMesh.interleave(src), src.uv);
         } catch (Throwable t) {
-            // 网格异常（太大/索引坏了）就一直返回 null，别每帧重试刷日志
+            // 网格异常（太大/索引坏了）：状态已记录，同样的键/姿态下不再每帧重试刷日志
             e.mesh = null;
         }
         return e.mesh;

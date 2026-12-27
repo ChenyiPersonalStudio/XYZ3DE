@@ -111,6 +111,48 @@ public final class SceneModel {
         cameraAnim = null;
     }
 
+    /* ---------------------------------------------------------------- 撤销快照（v0.16） */
+
+    /**
+     * 场景快照：物体顺序 + 选中项 + 下一个物体 id。
+     * 物体是轻量副本（SceneObject.snapshotCopy：mesh/texture/anim/rig/rigAnim 共享引用），
+     * 不含动画全局设置与相机轨道（它们归 AnimHistory 管，不随场景撤销回退）。
+     */
+    public static final class Snapshot {
+        /** 快照时刻的场景物体（顺序即列表顺序）；每项都是 snapshotCopy 的轻量副本 */
+        public final ArrayList<SceneObject> objects;
+        /** 快照时刻的选中物体 id（-1 = 无选中） */
+        public final int selectedId;
+        /** 快照时刻的下一个可用 id，恢复时一并还原，避免撤销后新增物体 id 撞车 */
+        public final int nextId;
+
+        Snapshot(ArrayList<SceneObject> objects, int selectedId, int nextId) {
+            this.objects = objects;
+            this.selectedId = selectedId;
+            this.nextId = nextId;
+        }
+    }
+
+    /** 当前场景的轻量快照（v0.16 撤销/重做）；不修改场景，也不碰动画全局设置 */
+    public Snapshot snapshot() {
+        ArrayList<SceneObject> list = new ArrayList<>(objects.size());
+        for (int i = 0; i < objects.size(); i++) {
+            SceneObject o = objects.get(i);
+            if (o != null) list.add(o.snapshotCopy());
+        }
+        return new Snapshot(list, selectedId, nextId);
+    }
+
+    /** 下一个将分配的物体 id（撤销/重做快照用） */
+    public int nextId() {
+        return nextId;
+    }
+
+    /** 恢复下一个物体 id（下限 1）；恢复场景快照时用，避免 id 复用撞车 */
+    public void setNextId(int value) {
+        nextId = Math.max(1, value);
+    }
+
     /** 初始示例场景：让人一打开就有东西可看，而不是空白不知从哪开始 */
     public void buildDefaultScene() {
         clear();

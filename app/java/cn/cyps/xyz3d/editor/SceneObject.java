@@ -135,6 +135,32 @@ public final class SceneObject {
         return o;
     }
 
+    /**
+     * 撤销快照用的轻量副本（v0.16）：数值字段照抄（Vec3 / String 不可变，可直接共享引用），
+     * mesh / texture / anim / rig / rigAnim 也共享引用，不深拷贝。
+     *
+     * 与 copy() 的分工：copy() 用于「复制物体」，副本必须能独立摆姿态，所以深拷贝骨架/轨道；
+     * 快照只描述「当时场景长什么样」，共享引用既省内存（40 步 × 多骨架物体不会把堆吃爆），
+     * 也避免把骨架/动画状态回退到旧副本（它们分别由骨架操作与 AnimHistory 负责）。
+     * 瞬态字段 skinnedMesh / rigPoseVersion 不复制，恢复时由 EditorView 按当前骨架重新刷新。
+     */
+    public SceneObject snapshotCopy() {
+        SceneObject o = new SceneObject(id, name, type);
+        o.position = position;
+        o.rotation = rotation;
+        o.scale = scale;
+        o.color = color;
+        o.mesh = mesh;
+        o.meshVersion = meshVersion;
+        o.material = material;
+        o.texture = texture;
+        o.textureName = textureName;
+        o.anim = anim;
+        o.rig = rig;
+        o.rigAnim = rigAnim;
+        return o;
+    }
+
     /** 世界空间 AABB（用于射线拾取） */
     public float[] aabb() {
         if (mesh != null) return meshAabb();

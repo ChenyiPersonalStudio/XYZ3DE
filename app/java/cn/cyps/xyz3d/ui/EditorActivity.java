@@ -23,8 +23,11 @@ import android.text.InputType;
 import android.text.TextWatcher;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowManager;
+import android.view.inputmethod.EditorInfo;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
@@ -108,6 +111,15 @@ public final class EditorActivity extends Activity implements EditorView.Listene
     private EditText[] posFields = new EditText[3];
     private EditText[] scaleFields = new EditText[3];
     private boolean updatingUi = false;
+
+    /**
+     * v0.16 属性面板输入框的撤销会话：首次有效改动前抓场景快照（不改动模型），
+     * 失焦 / 键盘完成 / 点别处 / 其他可撤销操作前再作为一步入栈 —— 连续输入只记一步，不逐字符记录。
+     */
+    private Object fieldUndoSnapshot;
+    private EditText fieldUndoField;
+    private boolean fieldUndoChanged;
+    private String fieldUndoLabel;
 
     /** 顶栏是动态的：对象模式一套按钮，建模模式另一套 */
     private LinearLayout topBar;
@@ -237,6 +249,7 @@ public final class EditorActivity extends Activity implements EditorView.Listene
             @Override
             public void onGenerate(float[] radii, float[] heights) {
                 profileView.setVisibility(View.GONE);
+                commitPendingFieldUndo(); // 输入框未提交的编辑先落栈，保证「旋转体」快照在它之后
                 if (editorView.createLathe(radii, heights)) {
                     toast(Strings.get("toast.lathe_created"));
                     scheduleSave();
@@ -267,6 +280,7 @@ public final class EditorActivity extends Activity implements EditorView.Listene
             @Override
             public void onGenerate(float[] xs, float[] zs) {
                 polygonView.setVisibility(View.GONE);
+                commitPendingFieldUndo(); // 输入框未提交的编辑先落栈，保证「添加 多边形」快照在它之后
                 if (editorView.addPolygonShape(xs, zs, 0.6f)) {
                     toast(Strings.get("toast.polygon_created"));
                     refreshAll();
@@ -485,6 +499,12 @@ public final class EditorActivity extends Activity implements EditorView.Listene
             @Override
             public void onClick(View v) {
                 exitAnimIfNeeded();
+                commitPendingFieldUndo();
+                if (model.selected() == null) {
+                    toast(Strings.get("toast.select_object"));
+                    return;
+                }
+                recordUndo("复制物体");
                 if (model.duplicateSelected() == null) toast(Strings.get("toast.select_object"));
                 else { refreshAll(); scheduleSave(); }
             }
@@ -494,6 +514,12 @@ public final class EditorActivity extends Activity implements EditorView.Listene
             @Override
             public void onClick(View v) {
                 exitAnimIfNeeded();
+                commitPendingFieldUndo();
+                if (model.selected() == null) {
+                    toast(Strings.get("toast.select_object"));
+                    return;
+                }
+                recordUndo("删除物体");
                 if (!model.deleteSelected()) toast(Strings.get("toast.select_object"));
                 else { refreshAll(); scheduleSave(); }
             }
@@ -521,10 +547,33 @@ public final class EditorActivity extends Activity implements EditorView.Listene
                 exitAnimIfNeeded();
                 if (editorView.editState.inEditMode()) editorView.exitEdit();
                 model.buildDefaultScene();
+                // 整场景重置等同替换场景：清撤销/重做与输入框未提交快照（与切工程/新建/导入一致）
+                replaceSceneState();
                 editorView.resetCamera();
                 fillTopBar();
                 refreshAll();
                 scheduleSave();
+            }
+        }), btnParams());
+
+        // v0.16：场景撤销（属性/增删/贴图等）在对象模式也要能触发，所以对象顶栏同样挂撤销/重做/历史
+        topBar.addView(divider());
+        topBar.addView(makeButton(Strings.get("editor.undo"), false, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                doSceneUndo(false);
+            }
+        }), btnParams());
+        topBar.addView(makeButton(Strings.get("editor.redo"), false, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                doSceneRedo(false);
+            }
+        }), btnParams());
+        topBar.addView(makeButton(Strings.get("editor.history"), false, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                openHistory();
             }
         }), btnParams());
 
@@ -638,14 +687,14 @@ public final class EditorActivity extends Activity implements EditorView.Listene
         topBar.addView(makeButton(Strings.get("editor.undo"), false, new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                if (!editorView.undoMesh()) toast(Strings.get("toast.no_undo"));
+                doSceneUndo(false);
             }
         }), btnParams());
 
         topBar.addView(makeButton(Strings.get("editor.redo"), false, new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                if (!editorView.redoMesh()) toast(Strings.get("toast.no_redo"));
+                doSceneRedo(false);
             }
         }), btnParams());
 
@@ -681,6 +730,7 @@ public final class EditorActivity extends Activity implements EditorView.Listene
                             return;
                         }
                         try {
+                            commitPendingFieldUndo(); // 对话框里的点击不走 Activity 触摸分发：先落栈再添加
                             if (editorView.addShape(Examples.build(which), Examples.name(which)) != null) {
                                 toast(Strings.format("toast.example_loaded", exampleLabel(which)));
                                 refreshAll();
@@ -697,8 +747,9 @@ public final class EditorActivity extends Activity implements EditorView.Listene
                 .show();
     }
 
-    /** 历史面板：列出最近的网格改动，可直接撤销/重做 */
+    /** 历史面板：列出最近的场景改动（属性/增删/网格等），可直接撤销/重做 */
     private void openHistory() {
+        commitPendingFieldUndo(); // 正在输入的数字框先落成一步，历史里才看得到
         final String[] labels = editorView.undoLabels();
         final String canRedo = editorView.canRedo() ? Strings.get("dialog.history_redo_mark") : "";
         if (labels.length == 0) {
@@ -717,16 +768,14 @@ public final class EditorActivity extends Activity implements EditorView.Listene
                         new DialogInterface.OnClickListener() {
                             @Override
                             public void onClick(DialogInterface dialog, int which) {
-                                if (editorView.undoMesh()) toast(Strings.get("toast.undone"));
-                                else toast(Strings.get("toast.no_undo"));
+                                doSceneUndo(true);
                             }
                         })
                 .setNeutralButton(Strings.get("dialog.history_redo_step"),
                         new DialogInterface.OnClickListener() {
                             @Override
                             public void onClick(DialogInterface dialog, int which) {
-                                if (editorView.redoMesh()) toast(Strings.get("toast.redone"));
-                                else toast(Strings.get("toast.no_redo"));
+                                doSceneRedo(true);
                             }
                         })
                 .setNegativeButton(Strings.get("dialog.close"), null)
@@ -813,12 +862,14 @@ public final class EditorActivity extends Activity implements EditorView.Listene
             return;
         }
         exitAnimIfNeeded();
+        commitPendingFieldUndo(); // 输入框未提交的编辑先落栈，保证「添加」快照在它之后
         try {
             switch (which) {
-                case 0: model.add(SceneObject.TYPE_CUBE); break;
-                case 1: model.add(SceneObject.TYPE_SPHERE); break;
-                case 2: model.add(SceneObject.TYPE_PLANE); break;
-                case 3: model.add(SceneObject.TYPE_CYLINDER); break;
+                // 内置原语直接改 model：先记一步场景撤销；4..8 走 addShape，由 EditorView 自己记
+                case 0: addPrimitive(SceneObject.TYPE_CUBE); break;
+                case 1: addPrimitive(SceneObject.TYPE_SPHERE); break;
+                case 2: addPrimitive(SceneObject.TYPE_PLANE); break;
+                case 3: addPrimitive(SceneObject.TYPE_CYLINDER); break;
                 case 4: editorView.addShape(PrimitiveData.cone(0.5f, 1.2f, 24), "圆锥"); break;
                 case 5: editorView.addShape(PrimitiveData.torus(0.42f, 0.16f, 32, 16), "圆环"); break;
                 case 6: editorView.addShape(PrimitiveData.pyramid(0.9f, 1.2f), "四棱锥"); break;
@@ -831,6 +882,12 @@ public final class EditorActivity extends Activity implements EditorView.Listene
         } catch (Throwable t) {
             toast(Strings.format("toast.shape_failed", t.getMessage()));
         }
+    }
+
+    /** 新建内置原语：先记一步场景撤销再加（v0.16）；自动选中语义与 model.add 一致 */
+    private void addPrimitive(int type) {
+        recordUndo("添加 " + SceneObject.typeName(type));
+        model.add(type);
     }
 
     private void openPolygon() {
@@ -934,7 +991,8 @@ public final class EditorActivity extends Activity implements EditorView.Listene
         return new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                model.add(type);
+                exitAnimIfNeeded();
+                addPrimitive(type);
                 refreshAll();
                 scheduleSave();
             }
@@ -1008,6 +1066,7 @@ public final class EditorActivity extends Activity implements EditorView.Listene
     }
 
     private void rebuildInspector() {
+        commitPendingFieldUndo(); // 面板重建前先把输入框这一轮编辑落成一步撤销，避免快照/顺序丢失
         inspector.removeAllViews();
         meshInfoView = null;
         SceneObject o = model.selected();
@@ -1061,7 +1120,10 @@ public final class EditorActivity extends Activity implements EditorView.Listene
                 public void onClick(View v) {
                     SceneObject sel = model.selected();
                     if (sel == null) return;
-                    sel.color = SceneModel.rgbToVec(rgb);
+                    Vec3 nv = SceneModel.rgbToVec(rgb);
+                    if (nv.x == sel.color.x && nv.y == sel.color.y && nv.z == sel.color.z) return;
+                    recordUndo("颜色");
+                    sel.color = nv;
                     scheduleSave();
                 }
             });
@@ -1081,8 +1143,11 @@ public final class EditorActivity extends Activity implements EditorView.Listene
                 public void onClick(View v) {
                     SceneObject sel = model.selected();
                     if (sel == null) return;
-                    sel.material = mat;
-                    scheduleSave();
+                    if (sel.material != mat) {
+                        recordUndo("材质");
+                        sel.material = mat;
+                        scheduleSave();
+                    }
                     rebuildInspector();
                 }
             });
@@ -1136,8 +1201,13 @@ public final class EditorActivity extends Activity implements EditorView.Listene
                 + (editorView.editState.inEditMode() ? Strings.get("inspector.modeling") : ""));
     }
 
+    /**
+     * 属性面板数字框（v0.16 起接场景撤销）：
+     * 输入仍然即时生效（保持旧手感），但撤销不逐字符记 —— 首次有效改动前抓场景快照，
+     * 失焦 / 键盘完成 / 点别处（dispatchTouchEvent）/ 其他可撤销操作前才作为一步入栈。
+     */
     private EditText makeNumberField(final int axis, final boolean isPosition) {
-        EditText et = new EditText(this);
+        final EditText et = new EditText(this);
         et.setInputType(android.text.InputType.TYPE_CLASS_NUMBER
                 | android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL
                 | android.text.InputType.TYPE_NUMBER_FLAG_SIGNED);
@@ -1146,6 +1216,31 @@ public final class EditorActivity extends Activity implements EditorView.Listene
         et.setBackground(toFieldBg());
         et.setPadding(dp(6), dp(4), dp(6), dp(4));
         et.setSingleLine(true);
+        et.setImeOptions(EditorInfo.IME_ACTION_DONE);
+        // 键盘「完成 / 回车」：提交这一轮编辑并收起焦点（失焦走同一个提交，重复调用无副作用）
+        et.setOnEditorActionListener(new TextView.OnEditorActionListener() {
+            @Override
+            public boolean onEditorAction(TextView v, int actionId, KeyEvent event) {
+                if (actionId == EditorInfo.IME_ACTION_DONE
+                        || actionId == EditorInfo.IME_ACTION_GO
+                        || actionId == EditorInfo.IME_ACTION_SEND
+                        || actionId == EditorInfo.IME_ACTION_NEXT
+                        || (event != null && event.getKeyCode() == KeyEvent.KEYCODE_ENTER
+                        && event.getAction() == KeyEvent.ACTION_DOWN)) {
+                    commitPendingFieldUndo();
+                    if (v != null) v.clearFocus();
+                    return true;
+                }
+                return false;
+            }
+        });
+        // 失焦：这一轮输入结束，落成一步撤销
+        et.setOnFocusChangeListener(new View.OnFocusChangeListener() {
+            @Override
+            public void onFocusChange(View v, boolean hasFocus) {
+                if (!hasFocus) commitPendingFieldUndo();
+            }
+        });
         et.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
             @Override public void onTextChanged(CharSequence s, int a, int b, int c) {}
@@ -1160,6 +1255,15 @@ public final class EditorActivity extends Activity implements EditorView.Listene
                 } catch (Exception e) {
                     return;
                 }
+                float old;
+                if (isPosition) {
+                    old = axis == 0 ? o.position.x : (axis == 1 ? o.position.y : o.position.z);
+                } else {
+                    old = axis == 0 ? o.scale.x : (axis == 1 ? o.scale.y : o.scale.z);
+                }
+                if (v == old) return; // 值没变（含清空/半截输入等中间态）：不记撤销、不重复写
+                // 本轮输入首次有效改动前抓快照；后续字符继续沿用同一份（连续输入只记一步）
+                beginFieldUndo(et, isPosition ? "修改位置" : "修改缩放");
                 if (isPosition) {
                     if (axis == 0) o.position = new Vec3(v, o.position.y, o.position.z);
                     if (axis == 1) o.position = new Vec3(o.position.x, v, o.position.z);
@@ -1249,6 +1353,118 @@ public final class EditorActivity extends Activity implements EditorView.Listene
     public void onAnimationEdited() {
         updateAnimUi();
         scheduleSave();
+    }
+
+    /* ---------------------------------------------------------------- 场景撤销的界面侧（v0.16） */
+
+    /**
+     * 记录一步场景撤销（先提交输入框里尚未落栈的编辑，保证撤销顺序与操作顺序一致）。
+     * 所有直接改 model / 选中物体字段的地方在改动前调用。
+     */
+    private void recordUndo(String label) {
+        commitPendingFieldUndo();
+        if (editorView != null) editorView.recordUndo(label);
+    }
+
+    /**
+     * 输入框撤销会话入口：本次会话首次有效改动前抓快照（此时模型还没被改）。
+     * 换到另一个输入框而上一轮还没提交时，先落栈再开新会话。
+     */
+    private void beginFieldUndo(EditText field, String label) {
+        if (fieldUndoSnapshot != null && fieldUndoField != field) {
+            commitPendingFieldUndo();
+        }
+        if (fieldUndoSnapshot == null) {
+            fieldUndoSnapshot = editorView == null ? null : editorView.captureUndoSnapshot();
+            fieldUndoField = field;
+            fieldUndoChanged = false;
+            fieldUndoLabel = label;
+        }
+        fieldUndoChanged = true;
+    }
+
+    /** 把输入框这一轮编辑落成一步撤销（失焦/回车/点别处/其他可撤销操作/重建面板前调用）；没改动不入栈 */
+    private void commitPendingFieldUndo() {
+        Object snap = fieldUndoSnapshot;
+        boolean changed = fieldUndoChanged;
+        String label = fieldUndoLabel;
+        fieldUndoSnapshot = null;
+        fieldUndoField = null;
+        fieldUndoChanged = false;
+        fieldUndoLabel = null;
+        if (snap != null && changed && editorView != null) {
+            editorView.commitUndoSnapshot(snap, label == null ? "属性" : label);
+        }
+    }
+
+    /** 丢弃未提交的输入框快照（整场景被替换时用，避免旧场景快照落进新场景的撤销栈） */
+    private void discardPendingFieldUndo() {
+        fieldUndoSnapshot = null;
+        fieldUndoField = null;
+        fieldUndoChanged = false;
+        fieldUndoLabel = null;
+    }
+
+    /** 整场景被替换：丢弃未提交快照 + 清撤销/重做/动画历史与建模态（EditorView.onSceneReplaced） */
+    private void replaceSceneState() {
+        discardPendingFieldUndo();
+        if (editorView != null) editorView.onSceneReplaced();
+    }
+
+    /** 顶栏/历史面板：撤销一步；announceSuccess=true 时成功也 toast（历史面板用） */
+    private void doSceneUndo(boolean announceSuccess) {
+        commitPendingFieldUndo(); // 正在输入的数字框：先把这轮编辑落成一步，再撤销它
+        if (editorView.undoMesh()) {
+            onHistoryApplied();
+            if (announceSuccess) toast(Strings.get("toast.undone"));
+        } else {
+            toast(Strings.get("toast.no_undo"));
+        }
+    }
+
+    /** 顶栏/历史面板：重做一步；announceSuccess=true 时成功也 toast（历史面板用） */
+    private void doSceneRedo(boolean announceSuccess) {
+        commitPendingFieldUndo();
+        if (editorView.redoMesh()) {
+            onHistoryApplied();
+            if (announceSuccess) toast(Strings.get("toast.redone"));
+        } else {
+            toast(Strings.get("toast.no_redo"));
+        }
+    }
+
+    /**
+     * 撤销/重做后的统一刷新：贴图按文件名重新挂回内存（撤销贴图/清贴图可能换掉字节），
+     * 物体条/属性面板/状态栏重建，再排一次自动存盘；EditorView 已同步通知选中/网格/建模态。
+     */
+    private void onHistoryApplied() {
+        TextureStore.attachAll(this, model.objects);
+        refreshAll();
+        scheduleSave();
+    }
+
+    /**
+     * 触摸分发前置（v0.16）：点到正在编辑的数字框之外（3D 视图、按钮、别的输入框…）时，
+     * 先把输入框这一轮改动落成一步撤销，再让正常点击/拖拽去记录后续步骤，保证栈顺序正确。
+     * 点在同一个数字框内（移动光标/继续输入）不提交，仍算同一轮编辑。
+     */
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent ev) {
+        if (ev != null && ev.getActionMasked() == MotionEvent.ACTION_DOWN && fieldUndoSnapshot != null) {
+            View f = fieldUndoField;
+            if (f == null || !touchInsideView(f, ev.getRawX(), ev.getRawY())) {
+                commitPendingFieldUndo();
+            }
+        }
+        return super.dispatchTouchEvent(ev);
+    }
+
+    private static boolean touchInsideView(View v, float rawX, float rawY) {
+        if (v == null) return false;
+        int[] loc = new int[2];
+        v.getLocationOnScreen(loc);
+        return rawX >= loc[0] && rawX < loc[0] + v.getWidth()
+                && rawY >= loc[1] && rawY < loc[1] + v.getHeight();
     }
 
     private void refreshAll() {
@@ -1392,13 +1608,17 @@ public final class EditorActivity extends Activity implements EditorView.Listene
                             });
                         }
                     };
-                    final MeshData mesh = ModelImporter.importBytes(bytes, name, progress);
+                    // v0.16：统一走 importRigged —— 无 skin 的 OBJ/GLB/无骨架模型结果与旧 importBytes 一致；
+                    // 带 skin 的 GLB 会同时带回 Skeleton + RigAnim（权重按顶点下标一一对应），一并挂到新物体上。
+                    final ModelImporter.RiggedImport imported = ModelImporter.importRigged(bytes, name, progress);
+                    final MeshData mesh = imported.mesh;
                     handler.post(new Runnable() {
                         @Override
                         public void run() {
                             dismissImportProgress();
                             exitAnimIfNeeded();
-                            if (editorView.addImportedMesh(mesh)) {
+                            commitPendingFieldUndo(); // 输入框未提交的编辑先落栈，保证「导入模型」快照在它之后
+                            if (editorView.addImportedMesh(mesh, imported.rig, imported.anim)) {
                                 toast(Strings.format("toast.imported", name,
                                         Integer.valueOf(mesh.triangleCount())));
                                 refreshAll();
@@ -1612,6 +1832,7 @@ public final class EditorActivity extends Activity implements EditorView.Listene
                             toast(Strings.get("toast.texture_failed"));
                             return;
                         }
+                        recordUndo("贴图");
                         sel.textureName = name;
                         sel.texture = data;
                         // 采样色会乘物体颜色：置白才能看到图片本来的颜色
@@ -1631,8 +1852,11 @@ public final class EditorActivity extends Activity implements EditorView.Listene
             toast(Strings.get("toast.select_object"));
             return;
         }
-        o.texture = null;
-        o.textureName = null;
+        if (o.texture != null || o.textureName != null) {
+            recordUndo("清除贴图");
+            o.texture = null;
+            o.textureName = null;
+        }
         rebuildInspector();
         scheduleSave();
         toast(Strings.get("toast.texture_cleared"));
@@ -1787,8 +2011,8 @@ public final class EditorActivity extends Activity implements EditorView.Listene
                         }
                         model.objects.remove(b);
                         model.selectedId = a.id;
-                        // 场景结构变了：清撤销栈/动画状态并统一刷新骨架蒙皮（v0.14）
-                        editorView.onSceneReplaced();
+                        // 场景结构变了：丢弃未提交输入快照、清撤销栈/动画状态并统一刷新骨架蒙皮
+                        replaceSceneState();
                         refreshAll();
                         scheduleSave();
                         new AlertDialog.Builder(EditorActivity.this)
@@ -1803,8 +2027,8 @@ public final class EditorActivity extends Activity implements EditorView.Listene
                                         if (model.fromJson(before)) {
                                             model.selectedId = selectedBefore;
                                             TextureStore.attachAll(EditorActivity.this, model.objects);
-                                            // 整场景回滚：重置动画/撤销状态并刷新骨架蒙皮（v0.14）
-                                            editorView.onSceneReplaced();
+                                            // 整场景回滚：丢弃未提交输入快照、重置动画/撤销状态并刷新骨架蒙皮
+                                            replaceSceneState();
                                             refreshAll();
                                             scheduleSave();
                                         }
@@ -1945,6 +2169,7 @@ public final class EditorActivity extends Activity implements EditorView.Listene
         handler.removeCallbacks(autoSave);
         handler.removeCallbacks(glErrorWatch);
         handler.removeCallbacks(fpsTick);
+        commitPendingFieldUndo(); // 离开界面前把输入框这一轮编辑落成一步撤销
         saveScene(false);
         editorView.onPause();
         super.onPause();
@@ -2230,7 +2455,7 @@ public final class EditorActivity extends Activity implements EditorView.Listene
         projects.setCurrentId(p.id);
         editorView.resetCamera();
         if (loadScene()) {
-            editorView.onSceneReplaced();
+            replaceSceneState();
             TextureStore.attachAll(EditorActivity.this, model.objects);
             refreshAll();
             toast(Strings.format("toast.project_created", p.name));
@@ -2268,7 +2493,7 @@ public final class EditorActivity extends Activity implements EditorView.Listene
         saveScene(false);
         projects.setCurrentId(p.id);
         if (loadScene()) {
-            editorView.onSceneReplaced();
+            replaceSceneState();
             TextureStore.attachAll(this, model.objects);
             refreshAll();
             toast(Strings.format("toast.project_switched", p.name));
@@ -2307,7 +2532,7 @@ public final class EditorActivity extends Activity implements EditorView.Listene
         }
         projects.setCurrentId(p.id);
         if (loadScene()) {
-            editorView.onSceneReplaced();
+            replaceSceneState();
             TextureStore.attachAll(this, model.objects);
             refreshAll();
             toast(Strings.format("toast.project_created", p.name));
@@ -2351,11 +2576,11 @@ public final class EditorActivity extends Activity implements EditorView.Listene
             }
         }
         if (loadScene()) {
-            editorView.onSceneReplaced();
+            replaceSceneState();
             TextureStore.attachAll(this, model.objects);
         } else {
             model.buildDefaultScene();
-            editorView.onSceneReplaced();
+            replaceSceneState();
             saveScene(false);
         }
         refreshAll();
@@ -2405,7 +2630,7 @@ public final class EditorActivity extends Activity implements EditorView.Listene
                             }
                             projects.setCurrentId(p.id);
                             if (loadScene()) {
-                                editorView.onSceneReplaced();
+                                replaceSceneState();
                                 TextureStore.attachAll(EditorActivity.this, model.objects);
                                 refreshAll();
                                 toast(Strings.format("project.imported", p.name));
@@ -2942,7 +3167,7 @@ public final class EditorActivity extends Activity implements EditorView.Listene
         }
         projects.setCurrentId(p.id);
         if (loadScene()) {
-            editorView.onSceneReplaced();
+            replaceSceneState();
             TextureStore.attachAll(this, model.objects);
             refreshAll();
             editorView.enterAnimMode();
@@ -2972,7 +3197,7 @@ public final class EditorActivity extends Activity implements EditorView.Listene
         }
         projects.setCurrentId(p.id);
         if (loadScene()) {
-            editorView.onSceneReplaced();
+            replaceSceneState();
             TextureStore.attachAll(this, model.objects);
             refreshAll();
             editorView.requestSelect(RigExamples.RIG_OBJECT_ID);

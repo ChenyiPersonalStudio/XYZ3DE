@@ -5,7 +5,7 @@
 **纯手写的 Android 3D 引擎与建模 / 动画 App。**  
 OpenGL ES 3.0 · Java 8 · 零第三方依赖 · 无网络权限 · 全部在手机上开发编译。
 
-MIT License · Android 7.0+ (API 24) · v0.15.0 · 60 个 Java 文件 / 约 2.5 万行 · 28 个测试类 / 2274 项断言
+MIT License · Android 7.0+ (API 24) · v0.16.0 · 60 个 Java 文件 / 约 2.76 万行 · 31 个测试类 / 2536 项断言
 
 - 官网：<https://cy-ps.cn/>
 - 下载 APK：<https://cy-ps.cn/download/xyz3d.apk>（或 [Releases](https://github.com/ChenyiPersonalStudio/XYZ3DE/releases)）
@@ -16,10 +16,10 @@ MIT License · Android 7.0+ (API 24) · v0.15.0 · 60 个 Java 文件 / 约 2.5 
 XYZ 3D ENGINE 是一个从零写的 Android 3D 建模与动画工具：没有 Unity/Unreal，没有第三方库，也没有服务端。
 
 - **渲染**：OpenGL ES 3.0 管线、4× MSAA、3 级级联阴影、后处理描边/暗角、程序化三平面材质、图片贴图（UV / 三平面）、视锥剔除
-- **建模**：内置原语 → 可编辑网格；面推拉、挤出、拖点、拖边、边环、Loop 细分、删面、焊接、旋转体、多边形挤出、布尔运算；40 步撤销 / 重做
-- **骨架蒙皮**：自动 3 / 5 节骨链与权重（每顶点最多 2 骨，线性混合蒙皮）；骨骼旋转关键帧、姿态拖动、骨架示例
+- **建模**：内置原语 → 可编辑网格；面推拉、挤出、拖点、拖边、边环、Loop 细分、删面、焊接、旋转体、多边形挤出、布尔运算；40 步场景快照撤销 / 重做（网格 + 位置/缩放/颜色/材质/贴图 + 增删/复制/导入）
+- **骨架蒙皮**：自动 3 / 5 节骨链与权重（每顶点最多 2 骨，线性混合蒙皮）；骨骼线 / 关节可视化与点选、骨骼旋转关键帧、姿态拖动、骨架示例；GLB 骨骼 / 权重 / 旋转动画导入；动态 VBO 蒙皮
 - **动画**：物体 / 相机 / 骨骼三条轨道；缓动 / 线性 / 跳变；多选、时间轴缩放、键数值、复制粘贴、撤销重做
-- **导出**：MP4（5 种比例 × 540 / 720 / 1080、24 / 30 / 60 fps、起止时间、后处理开关、可取消）、当前帧 PNG、OBJ / GLB、工程 JSON
+- **导出**：MP4（5 种比例 × 540 / 720 / 1080、24 / 30 / 60 fps、起止时间、后处理开关、可取消）、当前帧 PNG、OBJ / GLB（带当前蒙皮姿态）、工程 JSON
 - **工程与界面**：多工程管理、旧版单场景自动迁移、中英双语、启动动画、分享 App、崩溃记录
 
 应用包名 `cn.cyps.xyz3d`，APK 约 265 KB。**没有申请任何系统权限（包括网络权限）**，安装后完全离线运行。
@@ -35,16 +35,20 @@ XYZ 3D ENGINE 是一个从零写的 Android 3D 建模与动画工具：没有 Un
 | 点 / 边编辑 | 拖顶点、拖边（同时移动两端点）、X/Y/Z 锁轴；边环选整圈并一起拖动 |
 | 生成 | 全屏画截面 → 绕 Y 轴旋转体；画任意多边形 → 沿高度挤出（自交会被拦）；Loop 细分一次三角形 ×4；重合顶点焊接 |
 | 布尔 | 体素有符号距离场 + Marching Cubes：并集 / 差集 / 交集，精度 48 / 64 / 96；后台线程执行，可一键撤销整个场景 |
-| 撤销 | 每步网格改动带名字，最多 40 步；「历史」面板可见；重做 / 撤销快捷键在顶栏 |
+| 撤销 | 场景快照式撤销 / 重做，最多 40 步：网格编辑、位置 / 缩放 / 颜色 / 材质 / 贴图、增删 / 复制 / 导入都能回退；「历史」面板可见；模型编辑与对象模式顶栏都有撤销 / 重做按钮 |
 | 示例 | 台阶、L 形挤出、花瓶；动画示例、骨架示例（独立工程） |
 
 ### 骨架与蒙皮
 
 - 选中物体 → `⋯ → 骨架…` → 绑定 3 / 5 节骨链：沿包围盒最长轴等距生成，根在最小端；自动权重按顶点到骨骼线段距离反比混合并归一化（每顶点最多 2 骨）
 - 支持重新绑定权重、移除骨架；网格拓扑变化（挤出 / 细分 / 焊接 / 删面 / 撤销重做 / 布尔）自动重绑；只拖点 / 边 / 面时保留权重
+- 骨骼可视化：选中带骨架物体时画出骨链与关节（x-ray，跟随当前姿态），选中骨骼荧光绿高亮；单指轻点关节（24dp 内）切换选中骨骼；导出视频 / 帧时不画辅助层
+- 蒙皮性能：姿态变化时用动态 VBO（`glBufferSubData`）原地更新位置 / 法线，不重建 GPU 网格；rest 网格 / 拓扑变化才重建
+- GLB 骨骼与动画导入：读取 `skins`（joints / inverseBindMatrices）、`JOINTS_0` + `WEIGHTS_0`、`animations[0]` 的 rotation 通道（LINEAR / STEP），自动生成骨架、每顶点最多 2 骨权重和骨骼关键帧；无 skin 的模型仍走旧导入路径
 - 动画模式「轨道：骨骼」下可切骨；单指竖拖调 X、横拖调 Y（0.4°/dp），松手后打骨骼关键帧
 - 播放、拖播放头、MP4 导出、PNG 导出都会实时重新蒙皮；退出动画恢复基础姿态，存盘只写基础姿态 + 骨骼轨道
 - 数据写进工程 JSON 的可选字段 `rig` / `rigAnim`；旧工程没有这两个字段照常打开
+- OBJ / GLB 导出带出当前蒙皮姿态（按 rig 现场蒙皮）；不导出骨骼 / 动画数据
 
 ### 动画
 
@@ -96,7 +100,7 @@ app/java/cn/cyps/xyz3d/
 ├── io/                      Json / ModelImporter(OBJ + GLB) / ModelExporter / ProjectStore
 └── ui/                      EditorActivity / TimelineView / ExportOptions / Mp4Exporter / VideoMath
                              Strings(中英) / ProfileView / PolygonView / TextureStore / SplashView / ShareApp ...
-tools/                       28 个纯 JVM 测试（不用装 APK）
+tools/                       31 个纯 JVM 测试（不用装 APK）
 `@
 
 分层原则：`EditMesh` / `ModelImporter` / `ShadowMap` 等只管数学、不 import Android，所以能在桌面 JVM 上测试；`Mesh` 只管上传 GPU；`MeshData` 是不可变快照，撤销栈直接存引用。
@@ -132,18 +136,21 @@ bash build.sh
 bash run_tests.sh
 `@
 
-- 28 个测试类、**2274 项断言**，全部跑在普通 JVM 上，不需要设备或模拟器
+- 31 个测试类、**2536 项断言**，全部跑在普通 JVM 上，不需要设备或模拟器
 - 首次运行会下载测试依赖 Robolectric `android-all`（API 34，约 131 MiB，sha256 校验）到 `build/`；可设 `ANDROID_ALL_JAR=/path/to/android-all.jar` 复用已有文件；在开发手机上会自动使用本地 jar
 - 只需要 JDK 17+ 与 `curl`（首次下载）；`run_tests.sh` 会自己编译 app 和 tools，不依赖 `build.sh` 的产物
 - 覆盖：网格编辑 / 布尔 / 骨架与蒙皮 / 动画轨道与撤销 / 导出参数与编解码数学 / OBJ+GLB 导入导出 / 工程存储 / 时间轴 / 字符串 / 设备门槛；其中 `RigEditTest` 用 `Unsafe` + 反射驱动 `EditorView` 逻辑
 - 持续集成：`.github/workflows/ci.yml` 在每次 push / PR 上跑测试并构建 APK
 
 <details>
-<summary>28 个测试类一览（2274 项断言）</summary>
+<summary>31 个测试类一览（2536 项断言）</summary>
 
 | 测试 | 断言 | 覆盖面 |
 |---|---|---|
 | `RigEditTest` | 222 | EditorView 动画/骨骼轨道（Unsafe + 反射）：多选/批量/数值/撤销/轨道切换/绑定/姿态拖动/重采样 |
+| `GlbRigImportTest` | 153 | GLB skin/权重/旋转动画导入：骨链 rest/权重不变量/动画采样/降级 warning/坏文件容错 |
+| `SceneUndoTest` | 100 | 场景快照撤销：属性/增删/复制/导入/移动一步/对象引用保持/骨架重绑/栈上限/动画不回退 |
+| `ExportSkinnedTest` | 9 | 模型导出当前蒙皮姿态：与 rig.deform 一致、不依赖缓存、无骨架输出 rest |
 | `ExportOptionsTest` | 272 | 导出参数：范围夹取/帧数/时间映射/合法性/全片默认/5 种比例 × 3 档尺寸换算 |
 | `ProjectStoreTest` | 155 | 多工程存储：建删改查/迁移/贴图引用/清理（真磁盘） |
 | `ImporterTest` | 155 | OBJ/GLB 导入：顶点/面/UV（`vt` / TEXCOORD_0）/进度回调/错误 |
@@ -187,17 +194,17 @@ bash run_tests.sh
 
 ## 已知限制
 
-- **GLB 导入**只支持单文件 POSITION（float32）+ 可选 TEXCOORD_0 + 内嵌 BIN；不支持 Draco / meshopt、`.gltf`（外部 bin）、骨骼动画与材质；GLB 导出带 UV 时每角展开为独立顶点
-- **模型导出**（OBJ / GLB）只导出 rest 网格，不包含蒙皮后的姿态；GLB 不含骨骼 / 动画
+- **GLB 导入**只支持单文件 POSITION（float32）+ 可选 TEXCOORD_0 + 内嵌 BIN；新版支持 skin（`JOINTS_0`/`WEIGHTS_0`、`skins`）与 `animations[0]` 的旋转通道（LINEAR/STEP）；不支持 Draco / meshopt、`.gltf`（外部 bin）、材质、骨骼 translation/scale/morph、CUBICSPLINE、多段动画（会 warning 并忽略）；每顶点超过 2 骨影响只取权重最大的 2 根；旋转为欧拉角线性插值而非 slerp；带 skin 的网格不做焊接 / 丢零面积面（保持权重下标）
+- **模型导出**（OBJ / GLB）导出当前蒙皮姿态，但不含骨骼 / 动画数据；GLB 导出带 UV 时每角展开为独立顶点
 - **贴图**：对网格做挤出 / 细分 / 布尔等编辑会丢 UV，退回三平面投影；最多缓存 8 张
 - **布尔**：体素近似，贴面 / 共面接触有薄壳粘连与约 1–3% 体积误差；带骨架物体布尔后关节位置可能不匹配，需要重新绑定权重
-- **骨架**：每顶点最多 2 骨、只有旋转关键帧、无 IK、欧拉角无四元数、没有骨骼线 / 关节可视化；骨链只沿包围盒最长轴生成；每帧蒙皮会重建 GPU 网格，高面数模型播放可能变慢
+- **骨架**：每顶点最多 2 骨、只有旋转关键帧、无 IK / 骨骼位移缩放键、欧拉角无四元数；骨链只沿包围盒最长轴生成；有骨骼线 / 关节可视化与点选（只认关节圆点、只对当前选中物体）；动态 VBO 蒙皮会在每个蒙皮网格保留一份顶点 direct buffer
 - **动画**：不做灯光 / 材质关键帧；MP4 无音轨；带后处理导出会逐帧重建离屏资源，1080p 较慢；拖关键帧经过另一个键极近处（<1 ms）会覆盖；动画撤销不覆盖骨架绑定、网格编辑与物体增删
 - **渲染**：只有一盏固定方向光与一张 1024² 阴影贴图；旋转体只能绕 Y 轴
 - **界面**：英文模式下少量动态文案仍是中文（物体名、异常详情、撤销内置标签、骨骼名等）
 - **分发**：不发布到应用商店，仅官网与 GitHub Releases 分发
 
-计划中 / 未做：骨骼可视化与点选、IK 与骨骼位移/缩放键、动态 VBO 蒙皮、GLB 骨骼动画导入、导出蒙皮后的当前姿态、撤销覆盖位置 / 材质 / 增删。
+计划中 / 未做：IK 与骨骼位移/缩放键、GLB 骨骼/动画导出、场景撤销覆盖骨架绑定与动画（骨架 / 动画各有独立撤销）。
 
 ## 隐私
 
@@ -208,7 +215,7 @@ bash run_tests.sh
 
 ## 版本
 
-当前 **v0.15.0**（versionCode 20，2026-12-18）。完整历史见 [CHANGELOG.md](CHANGELOG.md)。
+当前 **v0.16.0**（versionCode 21，2026-12-27）。完整历史见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## License
 
@@ -224,5 +231,5 @@ App 本身不包含任何第三方代码或资源。测试用的 Robolectric `an
 
 - Website / APK: <https://cy-ps.cn/> · Privacy: <https://cy-ps.cn/privacy>
 - Build with JDK 17+ and the Android SDK (platform 34, build-tools 34+): `bash build.sh`
-- Tests: `bash run_tests.sh` (28 JVM test classes, 2274 assertions; downloads Robolectric android-all once)
+- Tests: `bash run_tests.sh` (31 JVM test classes, 2536 assertions; downloads Robolectric android-all once)
 - License: MIT

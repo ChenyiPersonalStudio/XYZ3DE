@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # XYZ 3D ENGINE — pure-JVM test suite (no device or emulator needed)
 #
-# Compiles app + tools and runs all 28 test classes (2274 assertions).
+# Compiles app + tools and runs all 31 test classes (2536 assertions).
 # Uses Robolectric's android-all (API 34) jar as the Android classpath. It is
 # downloaded into build/ (~131 MiB) on first run if not supplied; on the
 # development phone the local apkbuild/android-all.jar is picked up automatically.
@@ -75,7 +75,7 @@ if ! run_javac -encoding UTF-8 -source 8 -target 8 -nowarn -cp "$WORK/classes:$A
 fi
 [ -f "$WORK/tests/StringsTest.class" ] || { echo "TOOLS COMPILE FAILED"; exit 1; }
 
-TESTS="AnimationTest AnimExamplesTest AnimHistoryTest BooleanTest CameraTrackTest CascadeTest DeviceLimitsTest EdgeLoopTest EdgeTest ExamplesTest ExportOptionsTest ExporterTest FrustumTest ImporterTest MeshTest Mp4LogicTest ProjectStoreTest RigAnimTest RigEditTest SceneAnimTest SceneUvTest RigSceneTest ShadowMathTest ShapeTest SkeletonTest StringsTest TexturePlaceholderTest TimelineMathTest"
+TESTS="AnimationTest AnimExamplesTest AnimHistoryTest BooleanTest CameraTrackTest CascadeTest DeviceLimitsTest EdgeLoopTest EdgeTest ExamplesTest ExportOptionsTest ExportSkinnedTest ExporterTest FrustumTest GlbRigImportTest ImporterTest MeshTest Mp4LogicTest ProjectStoreTest RigAnimTest RigEditTest SceneAnimTest SceneUvTest RigSceneTest SceneUndoTest ShadowMathTest ShapeTest SkeletonTest StringsTest TexturePlaceholderTest TimelineMathTest"
 total_pass=0
 total_fail=0
 failed_tests=""

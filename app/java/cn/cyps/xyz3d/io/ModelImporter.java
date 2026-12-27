@@ -1,11 +1,16 @@
 package cn.cyps.xyz3d.io;
 
+import cn.cyps.xyz3d.editor.AnimTrack;
+import cn.cyps.xyz3d.editor.BoneTrack;
 import cn.cyps.xyz3d.editor.EditMesh;
+import cn.cyps.xyz3d.editor.RigAnim;
+import cn.cyps.xyz3d.editor.Skeleton;
 import cn.cyps.xyz3d.engine.Mat4;
 import cn.cyps.xyz3d.engine.MeshData;
 import cn.cyps.xyz3d.engine.Vec3;
 
 import java.nio.charset.Charset;
+import java.util.ArrayList;
 
 /**
  * 模型导入：把 .obj / .glb 的字节解析成编辑器能用的 MeshData。
@@ -22,13 +27,21 @@ import java.nio.charset.Charset;
  * UV（v0.13 起）：OBJ 读 vt、GLB 读 TEXCOORD_0，统一转成"每角 2 float、左上原点"的
  * corner uv 并一路带到 MeshData.uv；没有 UV 的模型 uv = null，行为与旧版完全一致。
  *
+ * 骨骼/动画（v0.16 起）：importRigged 在 importBytes 之外解析 GLB 的 skin（joints、
+ * inverseBindMatrices、JOINTS_0/WEIGHTS_0）和第 1 段 animations 的 rotation 通道，返回
+ * MeshData + Skeleton + RigAnim + warning。importBytes 的路径与结果保持不变：即使 GLB 带
+ * skin，importBytes 仍按普通网格（焊接 + 归一化）导入。
+ *
  * 失败一律抛 IllegalArgumentException，message 是能直接弹 toast 的中文。
  */
 public final class ModelImporter {
 
     /** 进度阶段：解析文件（OBJ 按字符/行、GLB 按三角形推进） */
     public static final int STAGE_PARSE = 0;
-    /** 进度阶段：焊接 + 清理 + 归一化（粗粒度：开始 0/total、结束 total/total） */
+    /**
+     * 进度阶段：焊接 + 清理 + 归一化（粗粒度：开始 0/total、结束 total/total）。
+     * 有可用 skin 的 GLB 跳过焊接/清理（保留原始顶点以对齐权重），只做归一化，但仍走该阶段。
+     */
     public static final int STAGE_WELD = 1;
 
     /**
@@ -38,6 +51,40 @@ public final class ModelImporter {
      */
     public interface Progress {
         void onProgress(int stage, int done, int total);
+    }
+
+    /**
+     * importRigged 的返回结果（v0.16）。普通模型也能用，此时 rig / anim / warning 都是 null。
+     * 字段只读，方便 UI / 场景层按需取用：
+     * - mesh：最终网格；有可用 skin 时保留原始顶点顺序（不焊接、不丢面、不删无用顶点），
+     *   只做与旧导入一致的归一化（X/Z 居中、minY=0、最大边 1.5）；
+     * - rig：有可用 skin 时的骨架 + 每顶点权重（boneA / boneB / weightA 与 mesh 顶点一一对应，
+     *   满足 Skeleton 的不变量；restPos 已变换到归一化后的网格局部空间）；
+     * - anim：第 1 段动画里可用的骨骼旋转轨道（BoneTrack，时间秒、欧拉角度 Y→X→Z）；否则 null；
+     * - warning：降级/忽略提示（中文，多条用「；」连接）；null 表示没有任何提示。
+     */
+    public static final class RiggedImport {
+        public final MeshData mesh;
+        public final Skeleton rig;
+        public final RigAnim anim;
+        public final String warning;
+
+        RiggedImport(MeshData mesh, Skeleton rig, RigAnim anim, String warning) {
+            this.mesh = mesh;
+            this.rig = rig;
+            this.anim = anim;
+            this.warning = warning;
+        }
+
+        /** 是否有可用的骨架（rig 非 null 且至少 1 根骨骼）。 */
+        public boolean hasRig() {
+            return rig != null && rig.bones != null && !rig.bones.isEmpty();
+        }
+
+        /** 是否有可用的骨骼动画（anim 非 null 且至少 1 个关键帧）。 */
+        public boolean hasAnim() {
+            return anim != null && !anim.isEmpty();
+        }
     }
 
     /**
@@ -109,6 +156,62 @@ public final class ModelImporter {
             throw new IllegalArgumentException("模型解析失败："
                     + (detail == null ? e.getClass().getSimpleName() : detail), e);
         }
+    }
+
+    /**
+     * 带骨骼/动画的导入（v0.16）：在 importBytes 之外解析 GLB 的 skin（joints、
+     * inverseBindMatrices、JOINTS_0/WEIGHTS_0）和第 1 段 animations 的 rotation 通道。
+     *
+     * 与 importBytes 的关系：
+     * - importBytes 的行为/结果完全不变（含焊接、dropZeroArea、归一化、烘焙节点世界矩阵），
+     *   即使 GLB 带 skin 也照旧按普通网格导入；
+     * - importRigged 在没有可用 skin 时直接走 importBytes 同一套网格路径，结果逐字节一致，
+     *   rig / anim 为 null；
+     * - importRigged 遇到可用 skin 时保留原始顶点（不焊接、不丢面、不删无用顶点），
+     *   因为骨架权重按顶点下标绑定，任何重排都会错位；只做与旧导入相同的归一化，
+     *   并把关节 restPos 一起变换到归一化后的网格局部空间。
+     *
+     * 支持范围：GLB 2.0；每个顶点最多 2 根骨骼（从 JOINTS_0 的 4 个影响里取权重最大的 2 根）；
+     * LINEAR / STEP 旋转轨道（四元数转欧拉角，度，Y→X→Z，写入 BoneTrack，时间单位秒）；
+     * translation / scale / morph 权重动画、CUBICSPLINE 插值不支持（忽略并给 warning）。
+     * 失败一律抛 IllegalArgumentException，message 是能直接弹 toast 的中文。
+     */
+    public static RiggedImport importRigged(byte[] data, String fileName) {
+        return importRigged(data, fileName, null);
+    }
+
+    /**
+     * 同 importRigged(data, fileName)，额外报告导入进度；progress 可为 null。
+     * 进度阶段与 importBytes 一致（STAGE_PARSE / STAGE_WELD）；有 skin 时 STAGE_WELD 只做归一化。
+     * 回调只用于展示：抛异常不会影响导入结果；真正的解析异常照常抛出。
+     */
+    public static RiggedImport importRigged(byte[] data, String fileName, Progress progress) {
+        if (data == null || data.length == 0) {
+            throw new IllegalArgumentException("文件是空的，读不到模型数据");
+        }
+        ProgressSink sink = new ProgressSink(progress);
+        try {
+            return dispatchRigged(data, fileName, sink);
+        } catch (IllegalArgumentException e) {
+            throw e;
+        } catch (RuntimeException e) {
+            String detail = e.getMessage();
+            throw new IllegalArgumentException("模型解析失败："
+                    + (detail == null ? e.getClass().getSimpleName() : detail), e);
+        }
+    }
+
+    /** 带骨骼的按扩展名分发；规则与 dispatch 一致，OBJ 只返回网格（rig/anim 为 null）。 */
+    private static RiggedImport dispatchRigged(byte[] data, String fileName, ProgressSink sink) {
+        String name = fileName == null ? "" : fileName.toLowerCase();
+        if (name.endsWith(".gltf")) {
+            throw new IllegalArgumentException("暂不支持 .gltf（只有 JSON，没有内嵌二进制）");
+        }
+        if (name.endsWith(".obj")) return new RiggedImport(importObj(data, sink), null, null, null);
+        if (name.endsWith(".glb")) return importGlbRigged(data, sink);
+        if (data.length >= 12 && readIntLE(data, 0) == GLB_MAGIC) return importGlbRigged(data, sink);
+        if (looksLikeObj(data)) return new RiggedImport(importObj(data, sink), null, null, null);
+        throw new IllegalArgumentException("认不出模型格式：只支持 .obj 和 .glb 文件");
     }
 
     /** 按扩展名分发；扩展名不认识时再按内容特征猜。 */
@@ -353,6 +456,15 @@ public final class ModelImporter {
      * 位置关系是对的。只解析三角形列表，压缩扩展明确报错。
      */
     private static MeshData importGlb(byte[] data, ProgressSink sink) {
+        GlbContainer glb = readGlb(data);
+        return buildFromGltf(glb.root, glb.bin, sink);
+    }
+
+    /**
+     * 读 GLB 容器：校验文件头，拆出 JSON 块与可选的 BIN 块。
+     * importBytes（旧路径）与 importRigged（骨骼路径）共用，错误消息与旧实现逐字一致。
+     */
+    private static GlbContainer readGlb(byte[] data) {
         if (data.length < 12) {
             throw new IllegalArgumentException("GLB 文件太小，连文件头都不完整");
         }
@@ -392,7 +504,10 @@ public final class ModelImporter {
             offset = aligned;
         }
         if (root == null) throw new IllegalArgumentException("GLB 里没有 JSON 数据块");
-        return buildFromGltf(root, bin, sink);
+        GlbContainer out = new GlbContainer();
+        out.root = root;
+        out.bin = bin;
+        return out;
     }
 
     /** 从 glTF 的 JSON 树 + BIN 字节构建网格。 */
@@ -643,6 +758,60 @@ public final class ModelImporter {
                 "POSITION", 3, COMPONENT_F32);
         if (positions.count > MAX_VERTICES) throw tooManyVertices(positions.count);
 
+        // 每个三角形的三个顶点（本地下标，越界已在读取时校验）
+        int[] corners = readTriangleCorners(root, bin, primitive, positions.count);
+
+        // TEXCOORD_0：可选；数量必须和 POSITION 对上（按顶点下标取），类型支持 F32 / normalized U8 / U16
+        float[] texcoord = null;
+        Json texJson = attributes.get("TEXCOORD_0");
+        if (texJson != null) {
+            texcoord = readTexcoord(root, bin, texJson, positions.count);
+        }
+
+        // 先按总量做上限检查，超了立刻报错，别白解析几十万个顶点
+        int totalTriangles = raw.triangleCount() + corners.length / 3;
+        if (totalTriangles > MAX_TRIANGLES) throw tooManyTriangles(totalTriangles);
+        int totalVertices = raw.vertexCount() + positions.count;
+        if (totalVertices > MAX_VERTICES) throw tooManyVertices(totalVertices);
+
+        int base = raw.vertexCount();
+        for (int i = 0; i < positions.count; i++) {
+            int o = positions.start + i * positions.stride;
+            float x = readFloatLE(bin, o);
+            float y = readFloatLE(bin, o + 4);
+            float z = readFloatLE(bin, o + 8);
+            if (!isFinite(x) || !isFinite(y) || !isFinite(z)) {
+                throw new IllegalArgumentException("GLB 的顶点坐标不是有效数字");
+            }
+            Vec3 p = world.transformPoint(new Vec3(x, y, z));
+            raw.addVertex(p.x, p.y, p.z);
+        }
+        for (int t = 0; t < corners.length; t += 3) {
+            int a = corners[t];
+            int b = corners[t + 1];
+            int c = corners[t + 2];
+            int ia = base + a;
+            int ib = base + b;
+            int ic = base + c;
+            if (texcoord == null) {
+                raw.addTriangle(ia, ib, ic);
+            } else {
+                raw.addTriangleUv(ia, ib, ic,
+                        texcoord[a * 2], texcoord[a * 2 + 1],
+                        texcoord[b * 2], texcoord[b * 2 + 1],
+                        texcoord[c * 2], texcoord[c * 2 + 1]);
+            }
+            work.step(sink);
+        }
+    }
+
+    /**
+     * 读取一个 primitive 的三角形角（本地顶点下标，长度 = 索引数或顶点数，按 3 个一组）。
+     * 有 indices 按索引 accessor 读（U8/U16/U32），没有按 0,1,2... 顺序；数量不是 3 的倍数、
+     * 索引类型不支持、索引越界都抛中文错误。旧 addPrimitive 与 v0.16 addPrimitiveRigged
+     * 共用这一套索引语义，保证两条导入路径的三角形顺序/错误消息一致。
+     */
+    private static int[] readTriangleCorners(Json root, byte[] bin, Json primitive, int positionCount) {
         AccessorView indices = null;
         int indexCount;
         Json indicesJson = primitive.get("indices");
@@ -660,75 +829,25 @@ public final class ModelImporter {
                 throw new IllegalArgumentException("GLB 的索引数量不是 3 的倍数：" + indexCount);
             }
         } else {
-            indexCount = positions.count;
+            indexCount = positionCount;
             if (indexCount % 3 != 0) {
                 throw new IllegalArgumentException("GLB 的顶点数量不是 3 的倍数，又没给索引，拼不出三角形");
             }
         }
-
-        // TEXCOORD_0：可选；数量必须和 POSITION 对上（按顶点下标取），类型支持 F32 / normalized U8 / U16
-        float[] texcoord = null;
-        Json texJson = attributes.get("TEXCOORD_0");
-        if (texJson != null) {
-            texcoord = readTexcoord(root, bin, texJson, positions.count);
-        }
-
-        // 先按总量做上限检查，超了立刻报错，别白解析几十万个顶点
-        int totalTriangles = raw.triangleCount() + indexCount / 3;
-        if (totalTriangles > MAX_TRIANGLES) throw tooManyTriangles(totalTriangles);
-        int totalVertices = raw.vertexCount() + positions.count;
-        if (totalVertices > MAX_VERTICES) throw tooManyVertices(totalVertices);
-
-        int base = raw.vertexCount();
-        for (int i = 0; i < positions.count; i++) {
-            int o = positions.start + i * positions.stride;
-            float x = readFloatLE(bin, o);
-            float y = readFloatLE(bin, o + 4);
-            float z = readFloatLE(bin, o + 8);
-            if (!isFinite(x) || !isFinite(y) || !isFinite(z)) {
-                throw new IllegalArgumentException("GLB 的顶点坐标不是有效数字");
-            }
-            Vec3 p = world.transformPoint(new Vec3(x, y, z));
-            raw.addVertex(p.x, p.y, p.z);
-        }
+        int[] corners = new int[indexCount];
         if (indices == null) {
-            for (int i = 0; i < indexCount; i += 3) {
-                int ia = base + i;
-                int ib = base + i + 1;
-                int ic = base + i + 2;
-                if (texcoord == null) {
-                    raw.addTriangle(ia, ib, ic);
-                } else {
-                    raw.addTriangleUv(ia, ib, ic,
-                            texcoord[i * 2], texcoord[i * 2 + 1],
-                            texcoord[(i + 1) * 2], texcoord[(i + 1) * 2 + 1],
-                            texcoord[(i + 2) * 2], texcoord[(i + 2) * 2 + 1]);
-                }
-                work.step(sink);
-            }
-        } else {
-            for (int i = 0; i < indexCount; i += 3) {
-                long a = readIndex(bin, indices.start + i * indices.stride, indices.componentType);
-                long b = readIndex(bin, indices.start + (i + 1) * indices.stride, indices.componentType);
-                long c = readIndex(bin, indices.start + (i + 2) * indices.stride, indices.componentType);
-                if (a >= positions.count || b >= positions.count || c >= positions.count) {
-                    throw new IllegalArgumentException("GLB 的三角形索引越界：这个 primitive 只有 "
-                            + positions.count + " 个顶点");
-                }
-                int ia = base + (int) a;
-                int ib = base + (int) b;
-                int ic = base + (int) c;
-                if (texcoord == null) {
-                    raw.addTriangle(ia, ib, ic);
-                } else {
-                    raw.addTriangleUv(ia, ib, ic,
-                            texcoord[(int) a * 2], texcoord[(int) a * 2 + 1],
-                            texcoord[(int) b * 2], texcoord[(int) b * 2 + 1],
-                            texcoord[(int) c * 2], texcoord[(int) c * 2 + 1]);
-                }
-                work.step(sink);
-            }
+            for (int i = 0; i < indexCount; i++) corners[i] = i;
+            return corners;
         }
+        for (int i = 0; i < indexCount; i++) {
+            long value = readIndex(bin, indices.start + i * indices.stride, indices.componentType);
+            if (value >= positionCount) {
+                throw new IllegalArgumentException("GLB 的三角形索引越界：这个 primitive 只有 "
+                        + positionCount + " 个顶点");
+            }
+            corners[i] = (int) value;
+        }
+        return corners;
     }
 
     /**
@@ -880,6 +999,1194 @@ public final class ModelImporter {
             out[i * 2 + 1] = v;
         }
         return out;
+    }
+
+    /* ------------------------------------------------- GLB 骨骼 / 动画（v0.16） */
+
+    /**
+     * GLB 带骨骼/动画导入入口：先看有没有真正可用的 skin（被网格节点引用、且至少一个
+     * 三角形 primitive 带 JOINTS_0 + WEIGHTS_0）。没有就退回旧 importGlb 路径（结果与
+     * importBytes 逐字节一致），有才走保留顶点的骨骼管线。
+     */
+    private static RiggedImport importGlbRigged(byte[] data, ProgressSink sink) {
+        GlbContainer glb = readGlb(data);
+        return buildRiggedFromGltf(glb.root, glb.bin, sink);
+    }
+
+    /**
+     * 骨骼管线的总流程：
+     * 1) 校验节点层级，算出每个节点的绑定世界矩阵（节点 TRS/matrix 沿父链累乘）；
+     * 2) 找被网格节点引用的 skin，解析 joints / inverseBindMatrices，建立骨骼表
+     *    （骨骼顺序 = 按 skin 下标升序、skin.joints 顺序去重；父骨骼 = 最近的祖先关节）；
+     * 3) 按场景节点顺序收集三角形；带 skin 的 primitive 顶点不烘焙网格节点变换
+     *    （glTF 规定 skinned mesh 的节点变换被忽略，顶点与关节同处 skin/世界空间），
+     *    未带 skin 的节点照旧烘焙世界矩阵；每顶点把 JOINTS_0 的 4 个影响归并成最多 2 骨；
+     * 4) 不焊接/不清理，只归一化（网格与关节 restPos 一起变换）；
+     * 5) 解析第 1 段动画的 rotation 通道，写入 RigAnim。
+     */
+    private static RiggedImport buildRiggedFromGltf(Json root, byte[] bin, ProgressSink sink) {
+        checkCompression(root);
+        Json nodes = root.get("nodes");
+        if (nodes != null && !nodes.isArray()) {
+            throw new IllegalArgumentException("GLB 的 nodes 字段不是数组，文件格式不对");
+        }
+        if (nodes == null || nodes.length() == 0) {
+            throw new IllegalArgumentException("GLB 里没有可解析的三角形");
+        }
+        int nodeCount = nodes.length();
+        int[] parentOf = buildParents(nodes, nodeCount);
+        Mat4[] world = new Mat4[nodeCount];
+        computeNodeWorlds(nodes, parentOf, world);
+        int[] roots = sceneRoots(root, nodes, parentOf, nodeCount);
+        ArrayList<Integer> order = new ArrayList<Integer>();
+        collectVisitOrder(nodes, roots, new boolean[nodeCount], order);
+
+        // 收集被网格节点引用的 skin，并预判是否有任何一个 primitive 带可用的骨骼权重
+        Json skins = root.get("skins");
+        if (skins != null && !skins.isArray()) {
+            throw new IllegalArgumentException("GLB 的 skins 字段不是数组，文件格式不对");
+        }
+        boolean[] usedSkin = new boolean[skins == null ? 0 : skins.length()];
+        boolean anySkinNode = false;
+        boolean anySkinnedPrimitive = false;
+        for (int k = 0; k < order.size(); k++) {
+            int nodeIndex = order.get(k).intValue();
+            Json node = nodes.at(nodeIndex);
+            Json meshJson = node.get("mesh");
+            if (meshJson == null) continue;
+            Json skinJson = node.get("skin");
+            if (skinJson == null) continue;
+            if (skins == null) {
+                throw new IllegalArgumentException("GLB 的节点引用了 skin，但文件里没有 skins 数组");
+            }
+            int skinIndex = skinJson.asInt();
+            if (skinIndex < 0 || skinIndex >= skins.length()) {
+                throw new IllegalArgumentException("GLB 的 skin 下标越界：" + skinIndex);
+            }
+            usedSkin[skinIndex] = true;
+            anySkinNode = true;
+            int meshIndex = meshJson.asInt();
+            Json meshes = root.get("meshes");
+            if (meshes == null || !meshes.isArray()) {
+                throw new IllegalArgumentException("GLB 里没有 meshes 数组");
+            }
+            if (meshIndex < 0 || meshIndex >= meshes.length()) {
+                throw new IllegalArgumentException("GLB 的 mesh 下标越界：" + meshIndex);
+            }
+            Json primitives = meshes.at(meshIndex).get("primitives");
+            if (primitives == null || !primitives.isArray()) continue;
+            for (int p = 0; p < primitives.length(); p++) {
+                Json primitive = primitives.at(p);
+                if (primitive == null || !primitive.isObject()) continue;
+                if (primitive.optInt("mode", MODE_TRIANGLES) != MODE_TRIANGLES) continue;
+                Json attrs = primitive.get("attributes");
+                if (attrs == null || !attrs.isObject()) continue;
+                if (attrs.get("JOINTS_0") != null && attrs.get("WEIGHTS_0") != null) {
+                    anySkinnedPrimitive = true;
+                }
+            }
+        }
+
+        boolean morphTargets = hasMorphTargets(root);
+        if (!anySkinNode || !anySkinnedPrimitive) {
+            // 没有可用 skin/权重：走与 importBytes 完全相同的旧网格路径
+            Warnings w = new Warnings();
+            if (anySkinNode) {
+                w.add("模型的 skin 没有可用的 JOINTS_0/WEIGHTS_0 权重，已按普通网格导入");
+            } else if (skins != null && skins.length() > 0) {
+                w.add("GLB 定义了 skin 但没有网格节点使用，已按普通网格导入");
+            }
+            if (animationCount(root) > 0) w.add("模型没有可用的骨骼，动画已忽略");
+            if (morphTargets) w.add("morph 目标（targets）暂不支持，已忽略");
+            MeshData mesh = buildFromGltf(root, bin, sink);
+            return new RiggedImport(mesh, null, null, w.text());
+        }
+
+        Warnings warnings = new Warnings();
+        if (morphTargets) warnings.add("morph 目标（targets）暂不支持，已忽略");
+        RigSkeletonData skeleton = buildRigSkeleton(root, bin, nodes, parentOf, world, usedSkin, warnings);
+
+        // 收集几何 + 逐顶点权重。注意：顶点按场景节点 DFS 顺序追加，权重跟在同一个循环里
+        // 逐顶点追加，所以 boneA/boneB/weightA 的下标与最终网格顶点严格一一对应。
+        RigBuild rb = new RigBuild();
+        WorkCounter work = new WorkCounter(glbTotalTriangles(root));
+        sink.parsePercent(0);
+        Json meshes = root.get("meshes");
+        for (int k = 0; k < order.size(); k++) {
+            int nodeIndex = order.get(k).intValue();
+            Json node = nodes.at(nodeIndex);
+            Json meshJson = node.get("mesh");
+            if (meshJson == null) continue;
+            if (meshes == null || !meshes.isArray()) {
+                throw new IllegalArgumentException("GLB 里没有 meshes 数组");
+            }
+            int meshIndex = meshJson.asInt();
+            if (meshIndex < 0 || meshIndex >= meshes.length()) {
+                throw new IllegalArgumentException("GLB 的 mesh 下标越界：" + meshIndex);
+            }
+            Json primitives = meshes.at(meshIndex).get("primitives");
+            if (primitives == null || !primitives.isArray()) continue;
+            int skinIndex = -1;
+            Json skinJson = node.get("skin");
+            if (skinJson != null) {
+                int si = skinJson.asInt();
+                if (si >= 0 && si < skeleton.skinInfos.length && skeleton.skinInfos[si] != null) {
+                    skinIndex = si;
+                }
+            }
+            for (int p = 0; p < primitives.length(); p++) {
+                addPrimitiveRigged(root, bin, primitives.at(p), world[nodeIndex], skinIndex,
+                        rb, skeleton, warnings, sink, work);
+            }
+        }
+        if (rb.raw.triangleCount() == 0) {
+            throw new IllegalArgumentException("GLB 里没有可解析的三角形");
+        }
+        sink.parseComplete();
+        Skeleton rig = new Skeleton();
+        MeshData mesh = finishRigged(rb, skeleton.bones, rig, sink);
+        RigAnim anim = buildRigAnim(root, bin, nodes, parentOf, world,
+                skeleton.nodeToBone, skeleton.boneNodes, warnings);
+        if (rig.bones.size() > 64) {
+            warnings.add("骨骼数 " + rig.bones.size() + " 超过 64，保存工程时骨架可能不会被保留");
+        }
+        return new RiggedImport(mesh, rig, anim, warnings.text());
+    }
+
+    /** 从 children 反推父节点（多个父节点时取先出现的；-1 = 根）。 */
+    private static int[] buildParents(Json nodes, int nodeCount) {
+        int[] parentOf = new int[nodeCount];
+        for (int i = 0; i < nodeCount; i++) parentOf[i] = -1;
+        for (int i = 0; i < nodeCount; i++) {
+            Json children = nodes.at(i).get("children");
+            if (children == null || !children.isArray()) continue;
+            for (int c = 0; c < children.length(); c++) {
+                int child = children.at(c).asInt();
+                if (child < 0 || child >= nodeCount) {
+                    throw new IllegalArgumentException("GLB 的节点下标越界：" + child);
+                }
+                if (parentOf[child] == -1) parentOf[child] = i;
+            }
+        }
+        return parentOf;
+    }
+
+    /**
+     * 所有节点的绑定世界矩阵：world[i] = world[parentOf[i]] * localMatrix(node i)。
+     * 与旧路径一样，节点 matrix 或 TRS 都支持；节点层级有环立即抛中文错误（不会死循环）。
+     */
+    private static void computeNodeWorlds(Json nodes, int[] parentOf, Mat4[] world) {
+        byte[] state = new byte[world.length]; // 0 未算 / 1 递归栈上 / 2 已算
+        for (int i = 0; i < world.length; i++) {
+            if (world[i] == null) computeNodeWorld(nodes, parentOf, world, state, i);
+        }
+    }
+
+    private static Mat4 computeNodeWorld(Json nodes, int[] parentOf, Mat4[] world,
+                                         byte[] state, int index) {
+        if (state[index] == 2) return world[index];
+        if (state[index] == 1) {
+            throw new IllegalArgumentException("GLB 的节点层级存在循环引用，无法解析");
+        }
+        state[index] = 1;
+        int p = parentOf[index];
+        Mat4 parentWorld = p < 0 ? new Mat4() : computeNodeWorld(nodes, parentOf, world, state, p);
+        Mat4 result = parentWorld.mul(localMatrix(nodes.at(index)));
+        world[index] = result;
+        state[index] = 2;
+        return result;
+    }
+
+    /**
+     * 场景根节点：有 scenes/scene 就按它取；没写 scenes 或 scene 没写 nodes 时把没有父节点的
+     * 节点当根（这样不会像旧路径那样把子节点又当根重复解析一遍）。下标越界直接报错。
+     */
+    private static int[] sceneRoots(Json root, Json nodes, int[] parentOf, int nodeCount) {
+        Json scenes = root.get("scenes");
+        if (scenes != null && scenes.isArray() && scenes.length() > 0) {
+            int sceneIndex = root.optInt("scene", 0);
+            if (sceneIndex < 0 || sceneIndex >= scenes.length()) {
+                throw new IllegalArgumentException("GLB 的 scene 下标越界：" + sceneIndex);
+            }
+            Json rootsJson = scenes.at(sceneIndex).get("nodes");
+            if (rootsJson != null && rootsJson.isArray() && rootsJson.length() > 0) {
+                int[] roots = new int[rootsJson.length()];
+                for (int i = 0; i < roots.length; i++) {
+                    roots[i] = rootsJson.at(i).asInt();
+                    if (roots[i] < 0 || roots[i] >= nodeCount) {
+                        throw new IllegalArgumentException("GLB 的节点下标越界：" + roots[i]);
+                    }
+                }
+                return roots;
+            }
+        }
+        int count = 0;
+        for (int i = 0; i < nodeCount; i++) {
+            if (parentOf[i] < 0) count++;
+        }
+        int[] roots = new int[count];
+        int at = 0;
+        for (int i = 0; i < nodeCount; i++) {
+            if (parentOf[i] < 0) roots[at++] = i;
+        }
+        return roots;
+    }
+
+    /** 场景节点 DFS 前序（每个节点只进一次；先父后子，几何/骨骼顺序确定）。 */
+    private static void collectVisitOrder(Json nodes, int[] roots, boolean[] visited,
+                                          ArrayList<Integer> order) {
+        for (int i = 0; i < roots.length; i++) collectNode(nodes, roots[i], visited, order);
+    }
+
+    private static void collectNode(Json nodes, int nodeIndex, boolean[] visited,
+                                    ArrayList<Integer> order) {
+        if (nodeIndex < 0 || nodeIndex >= nodes.length()) {
+            throw new IllegalArgumentException("GLB 的节点下标越界：" + nodeIndex);
+        }
+        if (visited[nodeIndex]) return;
+        visited[nodeIndex] = true;
+        order.add(Integer.valueOf(nodeIndex));
+        Json children = nodes.at(nodeIndex).get("children");
+        if (children == null || !children.isArray()) return;
+        for (int i = 0; i < children.length(); i++) {
+            collectNode(nodes, children.at(i).asInt(), visited, order);
+        }
+    }
+
+    private static int animationCount(Json root) {
+        Json animations = root.get("animations");
+        if (animations == null || !animations.isArray()) return 0;
+        return animations.length();
+    }
+
+    /** 是否有 primitive 带 morph targets（不支持，只用于给 warning；统计失败不影响导入）。 */
+    private static boolean hasMorphTargets(Json root) {
+        try {
+            Json meshes = root.get("meshes");
+            if (meshes == null || !meshes.isArray()) return false;
+            for (int m = 0; m < meshes.length(); m++) {
+                Json mesh = meshes.at(m);
+                if (mesh == null || !mesh.isObject()) continue;
+                Json primitives = mesh.get("primitives");
+                if (primitives == null || !primitives.isArray()) continue;
+                for (int p = 0; p < primitives.length(); p++) {
+                    Json primitive = primitives.at(p);
+                    if (primitive == null || !primitive.isObject()) continue;
+                    Json targets = primitive.get("targets");
+                    if (targets != null && targets.isArray() && targets.length() > 0) return true;
+                }
+            }
+        } catch (RuntimeException ignored) {
+            // 只为提示，统计失败不影响导入
+        }
+        return false;
+    }
+
+    /**
+     * 解析用到的 skins，建立骨骼表：
+     * - 骨骼下标顺序：按 skin 下标升序、每个 skin 的 joints 顺序；同一关节节点在多个 skin 里
+     *   只建一根骨骼（权重里的局部关节下标按各 skin 的 jointBones 映射到同一骨骼）；
+     * - 父骨骼 = 节点层级里最近的祖先关节（中间可以隔着 armature 等非关节节点）；
+     * - restPos = 节点绑定世界矩阵的平移（任务约定按节点层级 TRS/matrix 计算）；
+     * - inverseBindMatrices 会被读取并求逆，与节点绑定世界矩阵交叉校验；不一致/缺失只给
+     *   warning，仍按节点绑定姿态绑定（引擎的绑定姿态 = 网格 rest 姿态）。
+     */
+    private static RigSkeletonData buildRigSkeleton(Json root, byte[] bin, Json nodes, int[] parentOf,
+                                                    Mat4[] world, boolean[] usedSkin, Warnings warnings) {
+        Json skins = root.get("skins");
+        int nodeCount = nodes.length();
+        RigSkeletonData data = new RigSkeletonData(nodeCount, skins.length());
+        ArrayList<Mat4> ibmInv = new ArrayList<Mat4>();
+        for (int s = 0; s < skins.length(); s++) {
+            if (!usedSkin[s]) continue;
+            Json skin = skins.at(s);
+            if (skin == null || !skin.isObject()) {
+                throw new IllegalArgumentException("GLB 的 skin 数据格式不对（下标 " + s + "）");
+            }
+            Json jointsJson = skin.get("joints");
+            if (jointsJson == null || !jointsJson.isArray() || jointsJson.length() == 0) {
+                throw new IllegalArgumentException("GLB 的 skin 缺少 joints（或 joints 为空），无法绑定骨骼");
+            }
+            int jointCount = jointsJson.length();
+            int[] jointNodes = new int[jointCount];
+            for (int j = 0; j < jointCount; j++) {
+                int nodeIndex = jointsJson.at(j).asInt();
+                if (nodeIndex < 0 || nodeIndex >= nodeCount) {
+                    throw new IllegalArgumentException("GLB 的 skin.joints 下标越界：" + nodeIndex);
+                }
+                jointNodes[j] = nodeIndex;
+            }
+            Mat4[] ibm = null;
+            Json ibmJson = skin.get("inverseBindMatrices");
+            if (ibmJson != null) {
+                AccessorView view = readAccessor(root, bin, ibmJson.asInt(),
+                        "inverseBindMatrices", 16, COMPONENT_F32);
+                if (view.count != jointCount) {
+                    throw new IllegalArgumentException("GLB 的 inverseBindMatrices 数量（" + view.count
+                            + "）与 joints（" + jointCount + "）不一致");
+                }
+                ibm = new Mat4[jointCount];
+                for (int j = 0; j < jointCount; j++) {
+                    Mat4 m = new Mat4();
+                    for (int k = 0; k < 16; k++) {
+                        float v = readFloatLE(bin, view.start + j * view.stride + k * 4);
+                        if (!isFinite(v)) {
+                            throw new IllegalArgumentException("GLB 的 inverseBindMatrices 不是有效数字");
+                        }
+                        m.m[k] = v;
+                    }
+                    ibm[j] = m;
+                }
+            } else {
+                warnings.add("skin 缺少 inverseBindMatrices，已按节点绑定姿态处理");
+            }
+            int[] jointBones = new int[jointCount];
+            for (int j = 0; j < jointCount; j++) {
+                int nodeIndex = jointNodes[j];
+                int bone = data.nodeToBone[nodeIndex];
+                if (bone < 0) {
+                    bone = data.bones.size();
+                    data.nodeToBone[nodeIndex] = bone;
+                    data.boneNodes.add(Integer.valueOf(nodeIndex));
+                    data.bones.add(new Skeleton.Bone());
+                    ibmInv.add(null);
+                }
+                jointBones[j] = bone;
+                if (ibm != null) {
+                    Mat4 inv = ibm[j].invert();
+                    Mat4 existing = ibmInv.get(bone);
+                    if (existing == null) {
+                        ibmInv.set(bone, inv);
+                    } else if (!bindMatricesConsistent(existing, inv)) {
+                        warnings.add("不同 skin 对同一关节的 inverseBindMatrices 不一致，已采用先出现的绑定矩阵");
+                    }
+                }
+            }
+            SkinInfo info = new SkinInfo();
+            info.jointNodes = jointNodes;
+            info.jointBones = jointBones;
+            data.skinInfos[s] = info;
+        }
+
+        boolean warnedIbm = false;
+        for (int b = 0; b < data.bones.size(); b++) {
+            int nodeIndex = data.boneNodes.get(b).intValue();
+            Json node = nodes.at(nodeIndex);
+            int parentBone = -1;
+            int p = parentOf[nodeIndex];
+            while (p >= 0) {
+                int pb = data.nodeToBone[p];
+                if (pb >= 0) {
+                    parentBone = pb;
+                    break;
+                }
+                p = parentOf[p];
+            }
+            Vec3 rest = world[nodeIndex].transformPoint(Vec3.zero());
+            if (!isFinite(rest.x) || !isFinite(rest.y) || !isFinite(rest.z)) {
+                throw new IllegalArgumentException("GLB 的骨骼绑定位置不是有效数字");
+            }
+            String name = node.optString("name", "");
+            if (name.length() == 0) name = "bone" + b;
+            data.bones.set(b, new Skeleton.Bone(name, parentBone, rest));
+            Mat4 inv = ibmInv.get(b);
+            if (inv != null && !warnedIbm && !bindMatricesConsistent(inv, world[nodeIndex])) {
+                warnedIbm = true;
+                warnings.add("inverseBindMatrices 与节点绑定姿态不一致，已按节点绑定姿态绑定");
+            }
+        }
+        return data;
+    }
+
+    /**
+     * 骨骼路径的 primitive 解析：POSITION / 三角形索引 / TEXCOORD_0 与旧 addPrimitive 同一套
+     * 规则；额外读 JOINTS_0 / WEIGHTS_0，把每顶点的 4 个影响归并（同一骨骼权重相加）后取
+     * 权重最大的 2 根（主 + 次），归一化为主权重 weightA ∈ (0,1]：
+     * - 只落 1 根骨骼：boneB = -1、weightA = 1；
+     * - 2 根骨骼：boneA = 权重较大者、weightA = w1/(w1+w2)（保证 < 1）；
+     * - 没有任何有效权重/关节下标全越界：回退绑定到末尾追加的静态骨（不随动画移动）并 warning；
+     * - 同一骨骼出现多次（JOINTS_0 重复下标）：权重先相加再参与排序。
+     * 带 skin 的节点按 glTF 规则忽略网格节点变换（顶点保持原样）；不带 skin 的节点照旧
+     * 烘焙节点世界矩阵，几何绑定到静态骨。JOINTS_1/WEIGHTS_1 忽略并 warning。
+     */
+    private static void addPrimitiveRigged(Json root, byte[] bin, Json primitive, Mat4 nodeWorld,
+                                           int skinIndex, RigBuild rb, RigSkeletonData skeleton,
+                                           Warnings warnings, ProgressSink sink, WorkCounter work) {
+        int mode = primitive.optInt("mode", MODE_TRIANGLES);
+        if (mode != MODE_TRIANGLES) return;
+        Json attributes = primitive.get("attributes");
+        if (attributes == null || !attributes.isObject()) {
+            throw new IllegalArgumentException("GLB 的 primitive 缺少 attributes");
+        }
+        Json positionJson = attributes.get("POSITION");
+        if (positionJson == null) {
+            throw new IllegalArgumentException("GLB 的 primitive 缺少 POSITION 属性，无法确定顶点");
+        }
+        AccessorView positions = readAccessor(root, bin, positionJson.asInt(),
+                "POSITION", 3, COMPONENT_F32);
+        if (positions.count > MAX_VERTICES) throw tooManyVertices(positions.count);
+
+        int[] corners = readTriangleCorners(root, bin, primitive, positions.count);
+
+        float[] texcoord = null;
+        Json texJson = attributes.get("TEXCOORD_0");
+        if (texJson != null) {
+            texcoord = readTexcoord(root, bin, texJson, positions.count);
+        }
+
+        int totalTriangles = rb.raw.triangleCount() + corners.length / 3;
+        if (totalTriangles > MAX_TRIANGLES) throw tooManyTriangles(totalTriangles);
+        int totalVertices = rb.raw.vertexCount() + positions.count;
+        if (totalVertices > MAX_VERTICES) throw tooManyVertices(totalVertices);
+
+        boolean nodeHasSkin = skinIndex >= 0;
+        Json jointsJson = attributes.get("JOINTS_0");
+        Json weightsJson = attributes.get("WEIGHTS_0");
+        boolean useWeights = nodeHasSkin && jointsJson != null && weightsJson != null;
+        if (attributes.get("JOINTS_1") != null || attributes.get("WEIGHTS_1") != null) {
+            warnings.add("每个顶点超过 4 根骨骼权重，仅保留权重最大的 2 根");
+        }
+        int[] jointSlots = null;
+        float[] weightValues = null;
+        if (useWeights) {
+            jointSlots = readJoints4(root, bin, jointsJson, positions.count);
+            weightValues = readWeights4(root, bin, weightsJson, positions.count);
+        } else if (nodeHasSkin) {
+            warnings.add("部分 primitive 缺少 JOINTS_0/WEIGHTS_0，已按静态几何处理");
+        }
+        SkinInfo skin = useWeights ? skeleton.skinInfos[skinIndex] : null;
+        int staticBone = -1;
+        if (!useWeights) {
+            staticBone = ensureStaticBone(rb, skeleton.bones, warnings,
+                    nodeHasSkin ? null : "模型含未绑定骨骼的几何，已绑定到静态骨保持原位");
+        }
+
+        int base = rb.raw.vertexCount();
+        int[] uniqBone = new int[4];
+        float[] uniqWeight = new float[4];
+        for (int i = 0; i < positions.count; i++) {
+            int o = positions.start + i * positions.stride;
+            float x = readFloatLE(bin, o);
+            float y = readFloatLE(bin, o + 4);
+            float z = readFloatLE(bin, o + 8);
+            if (!isFinite(x) || !isFinite(y) || !isFinite(z)) {
+                throw new IllegalArgumentException("GLB 的顶点坐标不是有效数字");
+            }
+            if (nodeHasSkin) {
+                // glTF 规则：skinned mesh 节点的变换被忽略，顶点与关节同处 skin/世界空间
+                rb.raw.addVertex(x, y, z);
+            } else {
+                Vec3 p = nodeWorld.transformPoint(new Vec3(x, y, z));
+                rb.raw.addVertex(p.x, p.y, p.z);
+            }
+            if (!useWeights) {
+                rb.addBinding(staticBone, -1, 1f);
+                continue;
+            }
+            int o4 = i * 4;
+            int uniqCount = 0;
+            float invalidWeight = 0f;
+            for (int k = 0; k < 4; k++) {
+                int slot = jointSlots[o4 + k];
+                float w = weightValues[o4 + k];
+                if (!isFinite(w)) {
+                    invalidWeight += 1f;
+                    continue;
+                }
+                if (w < 0f) {
+                    invalidWeight += -w;
+                    continue;
+                }
+                if (w == 0f) continue;
+                if (slot < 0 || slot >= skin.jointBones.length) {
+                    invalidWeight += w;
+                    continue;
+                }
+                int bone = skin.jointBones[slot];
+                int at = -1;
+                for (int u = 0; u < uniqCount; u++) {
+                    if (uniqBone[u] == bone) {
+                        at = u;
+                        break;
+                    }
+                }
+                if (at >= 0) {
+                    uniqWeight[at] += w;
+                } else {
+                    uniqBone[uniqCount] = bone;
+                    uniqWeight[uniqCount] = w;
+                    uniqCount++;
+                }
+            }
+            if (invalidWeight > 0f) {
+                warnings.add("部分顶点的权重或关节下标无效，已忽略对应骨骼影响");
+            }
+            if (uniqCount == 0) {
+                staticBone = ensureStaticBone(rb, skeleton.bones, warnings,
+                        "部分顶点没有有效骨骼权重，已回退到静态骨保持原位");
+                rb.addBinding(staticBone, -1, 1f);
+                continue;
+            }
+            // 按权重从大到小排序（权重相同按下标小者优先，结果确定）
+            for (int u = 1; u < uniqCount; u++) {
+                int b = uniqBone[u];
+                float w = uniqWeight[u];
+                int v = u - 1;
+                while (v >= 0 && (uniqWeight[v] < w
+                        || (uniqWeight[v] == w && uniqBone[v] > b))) {
+                    uniqBone[v + 1] = uniqBone[v];
+                    uniqWeight[v + 1] = uniqWeight[v];
+                    v--;
+                }
+                uniqBone[v + 1] = b;
+                uniqWeight[v + 1] = w;
+            }
+            float dropped = 0f;
+            for (int u = 2; u < uniqCount; u++) dropped += uniqWeight[u];
+            if (dropped > 0.05f) {
+                warnings.add("部分顶点受 3~4 根骨骼影响，仅保留权重最大的 2 根");
+            }
+            float w1 = uniqWeight[0];
+            if (uniqCount >= 2) {
+                int b2 = uniqBone[1];
+                float w2 = uniqWeight[1];
+                float sum = w1 + w2;
+                float wa = isFinite(sum) && sum > 0f ? w1 / sum : 1f;
+                if (isFinite(wa) && wa > 0f && wa < 1f) {
+                    rb.addBinding(uniqBone[0], b2, wa);
+                } else {
+                    rb.addBinding(uniqBone[0], -1, 1f);
+                }
+            } else {
+                rb.addBinding(uniqBone[0], -1, 1f);
+            }
+        }
+
+        // 三角形（与旧 addPrimitive 完全相同的绕序 / UV 约定）
+        for (int t = 0; t < corners.length; t += 3) {
+            int a = corners[t];
+            int b = corners[t + 1];
+            int c = corners[t + 2];
+            int ia = base + a;
+            int ib = base + b;
+            int ic = base + c;
+            if (texcoord == null) {
+                rb.raw.addTriangle(ia, ib, ic);
+            } else {
+                rb.raw.addTriangleUv(ia, ib, ic,
+                        texcoord[a * 2], texcoord[a * 2 + 1],
+                        texcoord[b * 2], texcoord[b * 2 + 1],
+                        texcoord[c * 2], texcoord[c * 2 + 1]);
+            }
+            work.step(sink);
+        }
+    }
+
+    /**
+     * 首次需要时在骨骼表末尾追加一根静态骨（parent=-1、restPos=0、无动画轨道），
+     * 用于未绑定骨骼的几何（非 skin 节点/权重无效顶点），让它们保持原位且权重仍然合法
+     * （SceneModel 的 JSON 校验要求每顶点 boneA ∈ [0, bones.size())）。
+     */
+    private static int ensureStaticBone(RigBuild rb, ArrayList<Skeleton.Bone> bones, Warnings warnings,
+                                        String message) {
+        if (rb.staticBone < 0) {
+            rb.staticBone = bones.size();
+            bones.add(new Skeleton.Bone("static", -1, Vec3.zero()));
+        }
+        if (message != null) warnings.add(message);
+        return rb.staticBone;
+    }
+
+    /** 读 JOINTS_0（VEC4，U8/U16/U32）：返回 length = positionCount*4 的局部关节下标（越界值保留，绑定阶段再判）。 */
+    private static int[] readJoints4(Json root, byte[] bin, Json accessorJson, int positionCount) {
+        int accessorIndex = accessorJson.asInt();
+        int componentType = accessorComponentType(root, accessorIndex, "JOINTS_0");
+        if (componentType != COMPONENT_U8 && componentType != COMPONENT_U16
+                && componentType != COMPONENT_U32) {
+            throw new IllegalArgumentException("GLB 的 JOINTS_0 数据类型不受支持（componentType="
+                    + componentType + "）");
+        }
+        AccessorView view = readAccessor(root, bin, accessorIndex, "JOINTS_0", 4, componentType);
+        if (view.count != positionCount) {
+            throw new IllegalArgumentException("GLB 的 JOINTS_0 数量（" + view.count
+                    + "）与 POSITION（" + positionCount + "）不一致");
+        }
+        int componentSize = componentSize(componentType);
+        int[] out = new int[positionCount * 4];
+        for (int i = 0; i < positionCount; i++) {
+            for (int k = 0; k < 4; k++) {
+                long value = readIndex(bin, view.start + i * view.stride + k * componentSize,
+                        componentType);
+                out[i * 4 + k] = value > Integer.MAX_VALUE ? -1 : (int) value;
+            }
+        }
+        return out;
+    }
+
+    /**
+     * 读 WEIGHTS_0（VEC4）：F32 直接取；normalized U8/U16 按 1/255、1/65535 归一化。
+     * 非有限/负权重不在这里报错，绑定阶段按无效影响忽略并 warning。
+     */
+    private static float[] readWeights4(Json root, byte[] bin, Json accessorJson, int positionCount) {
+        int accessorIndex = accessorJson.asInt();
+        int componentType = accessorComponentType(root, accessorIndex, "WEIGHTS_0");
+        if (componentType != COMPONENT_F32 && componentType != COMPONENT_U8
+                && componentType != COMPONENT_U16) {
+            throw new IllegalArgumentException("GLB 的 WEIGHTS_0 数据类型不受支持（componentType="
+                    + componentType + "）");
+        }
+        if (componentType != COMPONENT_F32
+                && !accessorNormalized(root, accessorIndex, "WEIGHTS_0")) {
+            throw new IllegalArgumentException("GLB 的 WEIGHTS_0 是整数类型但没有标记 normalized，暂不支持");
+        }
+        AccessorView view = readAccessor(root, bin, accessorIndex, "WEIGHTS_0", 4, componentType);
+        if (view.count != positionCount) {
+            throw new IllegalArgumentException("GLB 的 WEIGHTS_0 数量（" + view.count
+                    + "）与 POSITION（" + positionCount + "）不一致");
+        }
+        float[] out = new float[positionCount * 4];
+        for (int i = 0; i < positionCount; i++) {
+            for (int k = 0; k < 4; k++) {
+                int o = view.start + i * view.stride + k * componentSize(componentType);
+                float w;
+                if (componentType == COMPONENT_F32) {
+                    w = readFloatLE(bin, o);
+                } else if (componentType == COMPONENT_U8) {
+                    w = (bin[o] & 0xFF) / 255f;
+                } else {
+                    w = readUShortLE(bin, o) / 65535f;
+                }
+                out[i * 4 + k] = w;
+            }
+        }
+        return out;
+    }
+
+    /**
+     * 带 skin 的收口：不焊接、不丢零面积面、不删无用顶点（权重按顶点下标绑定，重排会错位），
+     * 只做与旧导入一致的归一化（X/Z 居中、minY=0、最大边 1.5），并把关节 restPos 一起
+     * 变换到归一化后的网格局部空间。进度仍走 STAGE_WELD（0/100 → 100/100）。
+     */
+    private static MeshData finishRigged(RigBuild rb, ArrayList<Skeleton.Bone> bones,
+                                         Skeleton rig, ProgressSink sink) {
+        RawMesh raw = rb.raw;
+        int vertexCount = raw.vertexCount();
+        int triangleCount = raw.triangleCount();
+        if (vertexCount == 0) throw new IllegalArgumentException("模型里没有顶点数据");
+        if (vertexCount > MAX_VERTICES) throw tooManyVertices(vertexCount);
+        if (triangleCount > MAX_TRIANGLES) throw tooManyTriangles(triangleCount);
+        if (triangleCount == 0) throw new IllegalArgumentException("模型里没有有效三角形");
+        if (rb.bindCount != vertexCount) {
+            throw new IllegalArgumentException("模型解析失败：骨骼权重数量与顶点数量不一致");
+        }
+        sink.weldStart();
+        float minX = Float.MAX_VALUE, minY = Float.MAX_VALUE, minZ = Float.MAX_VALUE;
+        float maxX = -Float.MAX_VALUE, maxY = -Float.MAX_VALUE, maxZ = -Float.MAX_VALUE;
+        for (int i = 0; i < vertexCount; i++) {
+            int o = i * 3;
+            float x = raw.positions[o];
+            float y = raw.positions[o + 1];
+            float z = raw.positions[o + 2];
+            if (x < minX) minX = x;
+            if (y < minY) minY = y;
+            if (z < minZ) minZ = z;
+            if (x > maxX) maxX = x;
+            if (y > maxY) maxY = y;
+            if (z > maxZ) maxZ = z;
+        }
+        float centerX = (minX + maxX) * 0.5f;
+        float centerZ = (minZ + maxZ) * 0.5f;
+        float dx = maxX - minX;
+        float dy = maxY - minY;
+        float dz = maxZ - minZ;
+        float maxEdge = Math.max(dx, Math.max(dy, dz));
+        if (!(maxEdge > 1e-6f)) {
+            throw new IllegalArgumentException("模型所有顶点挤在一起，没法归一化");
+        }
+        float scale = NORMALIZE_EDGE / maxEdge;
+        float[] positions = new float[vertexCount * 3];
+        for (int i = 0; i < vertexCount; i++) {
+            int o = i * 3;
+            positions[o] = (raw.positions[o] - centerX) * scale;
+            positions[o + 1] = (raw.positions[o + 1] - minY) * scale;
+            positions[o + 2] = (raw.positions[o + 2] - centerZ) * scale;
+        }
+        short[] indices = new short[triangleCount * 3];
+        for (int i = 0; i < indices.length; i++) indices[i] = (short) raw.triangles[i];
+        // 每角 UV：RawMesh.cornerUv 是带余量的扩容缓冲，必须截到精确长度再交给 MeshData
+        // （MeshData 要求 uv.length == tri.length*2，否则整份 UV 会被当无效丢掉）
+        float[] cornerUv = null;
+        if (raw.hasUv && raw.cornerUvCount == indices.length * 2) {
+            cornerUv = new float[indices.length * 2];
+            System.arraycopy(raw.cornerUv, 0, cornerUv, 0, cornerUv.length);
+        }
+        MeshData mesh = new MeshData(positions, indices, cornerUv);
+
+        rig.bones.clear();
+        for (int b = 0; b < bones.size(); b++) {
+            Skeleton.Bone src = bones.get(b);
+            Vec3 rest = src.restPos == null ? Vec3.zero() : src.restPos;
+            Vec3 mapped = new Vec3((rest.x - centerX) * scale,
+                    (rest.y - minY) * scale,
+                    (rest.z - centerZ) * scale);
+            rig.bones.add(new Skeleton.Bone(src.name, src.parent, mapped));
+        }
+        rig.boneA = new int[vertexCount];
+        rig.boneB = new int[vertexCount];
+        rig.weightA = new float[vertexCount];
+        System.arraycopy(rb.boneA, 0, rig.boneA, 0, vertexCount);
+        System.arraycopy(rb.boneB, 0, rig.boneB, 0, vertexCount);
+        System.arraycopy(rb.weightA, 0, rig.weightA, 0, vertexCount);
+        rig.boundVertexCount = vertexCount;
+        sink.weldComplete();
+        return mesh;
+    }
+
+    /**
+     * 解析第 1 段动画的 rotation 通道并写入 RigAnim（tracks 下标 = 骨骼下标）。
+     *
+     * 关键：Skeleton 的 poseRot 是"相对绑定姿态、绕绑定空间轴"的欧拉角增量（度，Y→X→Z），
+     * 而 glTF 的 rotation 通道是关节相对父节点的绝对局部旋转。所以不能直接把四元数转欧拉角：
+     *   1) 取关节绑定局部旋转 R_bind（节点 rotation 四元数；matrix 节点从矩阵提取）；
+     *   2) deltaLocal = R_anim * R_bind^{-1}（相对绑定姿态、在父节点坐标系里的增量）；
+     *   3) 用父节点绑定世界旋转 Qp 共轭到网格空间：R_world = Qp * deltaLocal * Qp^{-1}；
+     *   4) 从 R_world 提取 Y→X→Z 欧拉角（与 Mat4.rotationEuler 互逆）。
+     * 这样"动画值 == 绑定值"时 poseRot 恰好是 0，父骨骼旋转由 Skeleton 的层级矩阵自动继承。
+     *
+     * 插值：LINEAR → EASE_LINEAR，STEP → EASE_STEP（在 BoneTrack 里按欧拉角分量线性/阶跃插值；
+     * 欧拉角逐分量展开到离上一帧最近的一圈以走短弧，但与 glTF 的球面插值仍是不同算法，
+     * 大角度/多轴复合旋转的关键帧之间会有差异，属已知限制）。
+     * 只导入 animations[0]；多段动画、非骨骼目标、translation/scale/weights 通道、
+     * CUBICSPLINE 曲线都忽略并给 warning，不崩。没有任何可用旋转轨道时返回 null。
+     */
+    private static RigAnim buildRigAnim(Json root, byte[] bin, Json nodes, int[] parentOf, Mat4[] world,
+                                        int[] nodeToBone, ArrayList<Integer> boneNodes, Warnings warnings) {
+        Json animations = root.get("animations");
+        if (animations == null || !animations.isArray() || animations.length() == 0) return null;
+        if (animations.length() > 1) {
+            warnings.add("GLB 含 " + animations.length() + " 段动画，只导入第 1 段");
+        }
+        Json anim = animations.at(0);
+        if (anim == null || !anim.isObject()) {
+            warnings.add("动画数据格式不对，已忽略动画");
+            return null;
+        }
+        Json channels = anim.get("channels");
+        Json samplers = anim.get("samplers");
+        if (channels == null || !channels.isArray() || samplers == null || !samplers.isArray()) {
+            warnings.add("动画缺少 channels/samplers，已忽略动画");
+            return null;
+        }
+        RigAnim out = new RigAnim();
+        boolean anyTrack = false;
+        boolean warnedNonJoint = false;
+        boolean warnedBadTarget = false;
+        boolean warnedTranslation = false;
+        boolean warnedScale = false;
+        boolean warnedWeights = false;
+        boolean warnedCubic = false;
+        boolean warnedQuat = false;
+        boolean warnedTime = false;
+        boolean warnedOrder = false;
+        for (int c = 0; c < channels.length(); c++) {
+            Json channel = channels.at(c);
+            if (channel == null || !channel.isObject()) {
+                warnedBadTarget = true;
+                continue;
+            }
+            Json target = channel.get("target");
+            if (target == null || !target.isObject()) {
+                warnedBadTarget = true;
+                continue;
+            }
+            String path = target.optString("path", "");
+            if ("weights".equals(path)) {
+                warnedWeights = true;
+                continue;
+            }
+            if (!"rotation".equals(path) && !"translation".equals(path) && !"scale".equals(path)) {
+                warnedBadTarget = true;
+                continue;
+            }
+            Json nodeJson = target.get("node");
+            if (nodeJson == null || !nodeJson.isNumber()) {
+                warnedBadTarget = true;
+                continue;
+            }
+            int nodeIndex = nodeJson.asInt();
+            if (nodeIndex < 0 || nodeIndex >= nodeToBone.length) {
+                warnedBadTarget = true;
+                continue;
+            }
+            int bone = nodeToBone[nodeIndex];
+            if (bone < 0) {
+                warnedNonJoint = true;
+                continue;
+            }
+            if ("translation".equals(path)) {
+                warnedTranslation = true;
+                continue;
+            }
+            if ("scale".equals(path)) {
+                warnedScale = true;
+                continue;
+            }
+            Json samplerJson = channel.get("sampler");
+            if (samplerJson == null || !samplerJson.isNumber()) {
+                warnedBadTarget = true;
+                continue;
+            }
+            int samplerIndex = samplerJson.asInt();
+            if (samplerIndex < 0 || samplerIndex >= samplers.length()) {
+                throw new IllegalArgumentException("GLB 的动画 sampler 下标越界：" + samplerIndex);
+            }
+            Json sampler = samplers.at(samplerIndex);
+            if (sampler == null || !sampler.isObject()) {
+                warnedBadTarget = true;
+                continue;
+            }
+            String interpolation = sampler.optString("interpolation", "LINEAR");
+            int ease;
+            if ("LINEAR".equals(interpolation)) {
+                ease = AnimTrack.EASE_LINEAR;
+            } else if ("STEP".equals(interpolation)) {
+                ease = AnimTrack.EASE_STEP;
+            } else if ("CUBICSPLINE".equals(interpolation)) {
+                warnedCubic = true;
+                continue;
+            } else {
+                warnedBadTarget = true;
+                continue;
+            }
+            Json inputJson = sampler.get("input");
+            Json outputJson = sampler.get("output");
+            if (inputJson == null || !inputJson.isNumber()
+                    || outputJson == null || !outputJson.isNumber()) {
+                warnedBadTarget = true;
+                continue;
+            }
+            AccessorView input = readAccessor(root, bin, inputJson.asInt(), "动画 input", 1, COMPONENT_F32);
+            AccessorView output = readAccessor(root, bin, outputJson.asInt(), "动画 output", 4, COMPONENT_F32);
+            if (input.count != output.count) {
+                throw new IllegalArgumentException("GLB 的动画关键帧数量不一致：时间 "
+                        + input.count + " 个，旋转 " + output.count + " 个");
+            }
+            int boneNode = boneNodes.get(bone).intValue();
+            Mat4 bindLocal = nodeBindRotation(nodes.at(boneNode));
+            Mat4 bindLocalInv = transposeRotation(bindLocal);
+            int parentNode = parentOf[boneNode];
+            Mat4 parentBind = parentNode >= 0 ? rotationPart(world[parentNode]) : new Mat4();
+            Mat4 parentBindInv = transposeRotation(parentBind);
+
+            int n = input.count;
+            float[] times = new float[n];
+            float[] qx = new float[n];
+            float[] qy = new float[n];
+            float[] qz = new float[n];
+            float[] qw = new float[n];
+            boolean[] keep = new boolean[n];
+            boolean[] badQuat = new boolean[n];
+            int keepCount = 0;
+            float prevTime = Float.NEGATIVE_INFINITY;
+            boolean unsorted = false;
+            for (int k = 0; k < n; k++) {
+                float t = readFloatLE(bin, input.start + k * input.stride);
+                if (!isFinite(t)) {
+                    warnedTime = true;
+                    continue;
+                }
+                if (t < 0f) t = 0f;
+                if (t < prevTime) unsorted = true;
+                prevTime = t;
+                int o = output.start + k * output.stride;
+                qx[k] = readFloatLE(bin, o);
+                qy[k] = readFloatLE(bin, o + 4);
+                qz[k] = readFloatLE(bin, o + 8);
+                qw[k] = readFloatLE(bin, o + 12);
+                float len2 = qx[k] * qx[k] + qy[k] * qy[k] + qz[k] * qz[k] + qw[k] * qw[k];
+                if (!isFinite(qx[k]) || !isFinite(qy[k]) || !isFinite(qz[k]) || !isFinite(qw[k])
+                        || !isFinite(len2) || !(len2 > 1e-12f)) {
+                    // 无效四元数：按"与绑定姿态相同"处理（poseRot 0），不把 NaN 带进骨架
+                    warnedQuat = true;
+                    badQuat[k] = true;
+                }
+                times[k] = t;
+                keep[k] = true;
+                keepCount++;
+            }
+            if (unsorted) warnedOrder = true;
+            if (keepCount == 0) continue;
+            // 按时间稳定排序后写键（BoneTrack 要求升序；同刻键交给 putKey 的 1ms 覆盖规则）
+            int[] keyOrder = new int[keepCount];
+            int at = 0;
+            for (int k = 0; k < n; k++) {
+                if (keep[k]) keyOrder[at++] = k;
+            }
+            for (int i = 1; i < keyOrder.length; i++) {
+                int key = keyOrder[i];
+                int j = i - 1;
+                while (j >= 0 && times[keyOrder[j]] > times[key]) {
+                    keyOrder[j + 1] = keyOrder[j];
+                    j--;
+                }
+                keyOrder[j + 1] = key;
+            }
+            // 按时间顺序算欧拉角，并逐分量展开到离上一帧最近的一圈，让 BoneTrack 的
+            // 欧拉角线性插值走短弧（例如 0°→120°→240° 而不是 0°→120°→-120°）。
+            BoneTrack track = out.ensure(bone);
+            float prevX = Float.NaN;
+            float prevY = Float.NaN;
+            float prevZ = Float.NaN;
+            for (int i = 0; i < keyOrder.length; i++) {
+                int k = keyOrder[i];
+                Vec3 rot;
+                if (badQuat[k]) {
+                    rot = Vec3.zero();
+                } else {
+                    Mat4 rAnim = quaternionMatrix(new float[] { qx[k], qy[k], qz[k], qw[k] });
+                    Mat4 deltaLocal = rAnim.mul(bindLocalInv);
+                    Mat4 rWorld = parentBind.mul(deltaLocal).mul(parentBindInv);
+                    rot = eulerYXZ(rWorld);
+                }
+                float rx = unwrapNear(rot.x, prevX);
+                float ry = unwrapNear(rot.y, prevY);
+                float rz = unwrapNear(rot.z, prevZ);
+                prevX = rx;
+                prevY = ry;
+                prevZ = rz;
+                track.putKey(times[k], new Vec3(rx, ry, rz), ease);
+            }
+            anyTrack = true;
+        }
+        if (warnedNonJoint) warnings.add("动画通道的目标节点不是骨骼，已忽略");
+        if (warnedBadTarget) warnings.add("部分动画通道格式不完整或插值方式未知，已忽略");
+        if (warnedTranslation) warnings.add("骨骼 translation 动画暂不支持，已忽略");
+        if (warnedScale) warnings.add("骨骼 scale 动画暂不支持，已忽略");
+        if (warnedWeights) warnings.add("morph 权重动画暂不支持，已忽略");
+        if (warnedCubic) warnings.add("CUBICSPLINE 动画曲线暂不支持，已忽略");
+        if (warnedQuat) warnings.add("动画旋转四元数无效，已按绑定姿态处理");
+        if (warnedTime) warnings.add("动画关键帧时间无效，已忽略该关键帧");
+        if (warnedOrder) warnings.add("动画关键帧时间未排序，已按时间排序");
+        if (!anyTrack) {
+            warnings.add("动画没有可用的骨骼旋转通道，已忽略");
+            return null;
+        }
+        return out;
+    }
+
+    /**
+     * 把欧拉角分量展开到离上一帧最近的一圈（±360° 的整数倍），让关键帧之间线性插值走短弧。
+     * 加减 360° 不改变 Mat4.rotationEuler 的旋转结果；prev 为 NaN（首帧）时原样返回。
+     */
+    private static float unwrapNear(float value, float prev) {
+        if (!(prev == prev)) return value;
+        float out = value;
+        while (out - prev > 180f) out -= 360f;
+        while (out - prev < -180f) out += 360f;
+        return out;
+    }
+
+    /** 节点绑定姿态的局部旋转：matrix 节点从矩阵提旋转；否则 rotation 四元数；都没有 = 单位阵。 */
+    private static Mat4 nodeBindRotation(Json node) {
+        if (node.get("matrix") != null) return rotationPart(localMatrix(node));
+        Json rotation = node.get("rotation");
+        if (rotation != null) return quaternionMatrix(vec4(rotation, "rotation"));
+        return new Mat4();
+    }
+
+    /**
+     * 取矩阵的旋转部分（正交化）：列 0 归一化，列 1 去掉列 0 分量后归一化，列 2 = 列 0 × 列 1。
+     * 用于从可能带缩放的节点/世界矩阵里提取旋转，供动画增量共轭使用。
+     */
+    private static Mat4 rotationPart(Mat4 m) {
+        float ax = m.m[0], ay = m.m[1], az = m.m[2];
+        float alen = (float) Math.sqrt(ax * ax + ay * ay + az * az);
+        if (!(alen > 1e-8f) || !isFinite(alen)) {
+            ax = 1f;
+            ay = 0f;
+            az = 0f;
+        } else {
+            ax /= alen;
+            ay /= alen;
+            az /= alen;
+        }
+        float bx = m.m[4], by = m.m[5], bz = m.m[6];
+        float dot = ax * bx + ay * by + az * bz;
+        bx -= ax * dot;
+        by -= ay * dot;
+        bz -= az * dot;
+        float blen = (float) Math.sqrt(bx * bx + by * by + bz * bz);
+        if (!(blen > 1e-8f) || !isFinite(blen)) {
+            // 列 0 与列 1 共线：换一个与列 0 垂直的基准方向
+            if (Math.abs(ax) < 0.9f) {
+                bx = 0f;
+                by = 1f;
+                bz = 0f;
+            } else {
+                bx = 1f;
+                by = 0f;
+                bz = 0f;
+            }
+            dot = ax * bx + ay * by + az * bz;
+            bx -= ax * dot;
+            by -= ay * dot;
+            bz -= az * dot;
+            blen = (float) Math.sqrt(bx * bx + by * by + bz * bz);
+        }
+        bx /= blen;
+        by /= blen;
+        bz /= blen;
+        Mat4 out = new Mat4();
+        out.m[0] = ax;
+        out.m[1] = ay;
+        out.m[2] = az;
+        out.m[4] = bx;
+        out.m[5] = by;
+        out.m[6] = bz;
+        out.m[8] = ay * bz - az * by;
+        out.m[9] = az * bx - ax * bz;
+        out.m[10] = ax * by - ay * bx;
+        return out;
+    }
+
+    /** 旋转矩阵的转置（= 逆）；平移/齐次项清零，只保留 3x3 旋转块。 */
+    private static Mat4 transposeRotation(Mat4 r) {
+        Mat4 out = new Mat4();
+        out.m[0] = r.m[0];
+        out.m[1] = r.m[4];
+        out.m[2] = r.m[8];
+        out.m[4] = r.m[1];
+        out.m[5] = r.m[5];
+        out.m[6] = r.m[9];
+        out.m[8] = r.m[2];
+        out.m[9] = r.m[6];
+        out.m[10] = r.m[10];
+        return out;
+    }
+
+    /**
+     * 从旋转矩阵提取 Y→X→Z 欧拉角（度），与 Mat4.rotationEuler 互逆：
+     * R = Ry(y) * Rx(x) * Rz(z)。列主序下 m[col*4+row] = R[row][col]。
+     * x 由 R[1][2] 求；万向锁（x = ±90°）时令 z = 0，只保留 y（常规做法，结果确定）。
+     */
+    private static Vec3 eulerYXZ(Mat4 r) {
+        float[] m = r.m;
+        float s = -m[9]; // -R[1][2]
+        if (s > 1f) s = 1f;
+        if (s < -1f) s = -1f;
+        float x = (float) Math.asin(s);
+        float cx = (float) Math.cos(x);
+        float y;
+        float z;
+        if (Math.abs(cx) > 1e-5f) {
+            y = (float) Math.atan2(m[8], m[10]); // R[0][2], R[2][2]
+            z = (float) Math.atan2(m[1], m[5]);  // R[1][0], R[1][1]
+        } else {
+            // 万向锁：x=+90° 时 R00=cos(b-c)、R01=sin(b-c)；x=-90° 时 R00=cos(b+c)、R01=-sin(b+c)。
+            // 统一令 z=0（只保留 y），符号随 x 的正负翻转，保证与 R=Ry*Rx*Rz 矩阵等价。
+            float sign = s >= 0f ? 1f : -1f;
+            y = (float) Math.atan2(sign * m[4], m[0]);
+            z = 0f;
+        }
+        return new Vec3((float) Math.toDegrees(x), (float) Math.toDegrees(y), (float) Math.toDegrees(z));
+    }
+
+    /**
+     * 判断 inverse(IBM) 与节点绑定世界矩阵是否一致：平移按相对误差 1%，
+     * 旋转/缩放/齐次项按 2%。不一致只 warning（以节点绑定姿态为准）。
+     */
+    private static boolean bindMatricesConsistent(Mat4 a, Mat4 b) {
+        float transScale = 1f;
+        for (int c = 12; c <= 14; c++) {
+            float va = Math.abs(a.m[c]);
+            float vb = Math.abs(b.m[c]);
+            if (va > transScale) transScale = va;
+            if (vb > transScale) transScale = vb;
+        }
+        for (int c = 12; c <= 14; c++) {
+            if (!(Math.abs(a.m[c] - b.m[c]) <= 1e-2f * transScale)) return false;
+        }
+        int[] upper = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 15 };
+        float upperScale = 1f;
+        for (int k = 0; k < upper.length; k++) {
+            float va = Math.abs(a.m[upper[k]]);
+            float vb = Math.abs(b.m[upper[k]]);
+            if (va > upperScale) upperScale = va;
+            if (vb > upperScale) upperScale = vb;
+        }
+        float tol = 2e-2f * upperScale;
+        for (int k = 0; k < upper.length; k++) {
+            if (!(Math.abs(a.m[upper[k]] - b.m[upper[k]]) <= tol)) return false;
+        }
+        return true;
+    }
+
+    /** 收集去重后的中文 warning；多条用「；」连接；没有任何提示时 text() 返回 null。 */
+    private static final class Warnings {
+        private final ArrayList<String> items = new ArrayList<String>();
+
+        void add(String message) {
+            if (message == null || message.length() == 0) return;
+            if (!items.contains(message)) items.add(message);
+        }
+
+        String text() {
+            if (items.isEmpty()) return null;
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < items.size(); i++) {
+                if (i > 0) sb.append('；');
+                sb.append(items.get(i));
+            }
+            return sb.toString();
+        }
+    }
+
+    /** readGlb 拆出的 JSON 根与（可选的）BIN 字节。 */
+    private static final class GlbContainer {
+        Json root;
+        byte[] bin;
+    }
+
+    /** 一个被使用到的 skin：joints 节点列表 + 每个局部关节下标对应的骨骼下标。 */
+    private static final class SkinInfo {
+        int[] jointNodes;
+        int[] jointBones;
+    }
+
+    /** 骨骼构建中间数据：bones 先占位，几何收集前填好；之后可能追加静态骨。 */
+    private static final class RigSkeletonData {
+        final ArrayList<Skeleton.Bone> bones = new ArrayList<Skeleton.Bone>();
+        final ArrayList<Integer> boneNodes = new ArrayList<Integer>();
+        final int[] nodeToBone;
+        final SkinInfo[] skinInfos;
+
+        RigSkeletonData(int nodeCount, int skinCount) {
+            nodeToBone = new int[nodeCount];
+            for (int i = 0; i < nodeCount; i++) nodeToBone[i] = -1;
+            skinInfos = new SkinInfo[skinCount];
+        }
+    }
+
+    /** 骨骼路径的临时网格 + 逐顶点绑定数组（下标与 raw.positions 的顶点一一对应）。 */
+    private static final class RigBuild {
+        final RawMesh raw = new RawMesh();
+        int[] boneA = new int[64];
+        int[] boneB = new int[64];
+        float[] weightA = new float[64];
+        int bindCount;
+        int staticBone = -1;
+
+        void addBinding(int a, int b, float w) {
+            if (bindCount >= boneA.length) {
+                boneA = growInts(boneA, bindCount + 1);
+                boneB = growInts(boneB, bindCount + 1);
+                weightA = growFloats(weightA, bindCount + 1);
+            }
+            boneA[bindCount] = a;
+            boneB[bindCount] = b;
+            weightA[bindCount] = w;
+            bindCount++;
+        }
     }
 
     /* ------------------------------------------------------------ 收口处理 */

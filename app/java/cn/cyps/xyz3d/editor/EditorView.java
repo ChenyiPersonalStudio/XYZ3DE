@@ -58,6 +58,8 @@ public final class EditorView extends GLSurfaceView {
     private static final int UNDO_LIMIT = 40;
     /** 拖动前手要移动多少 dp 才算拖动（防止点一下手抖就改了模型） */
     private static final float DRAG_SLOP_DP = 6f;
+    /** 骨骼点选半径（dp，v0.16）：单指轻点在关节屏幕投影这个范围内选中最近骨骼 */
+    public static final float BONE_PICK_RADIUS_DP = 24f;
 
     public final SceneModel model = new SceneModel();
     public final Camera camera = new Camera();
@@ -85,6 +87,8 @@ public final class EditorView extends GLSurfaceView {
 
     /* ---- 建模拖拽的临时状态 ---- */
     private boolean dragActive;
+    /** v0.16：本次对象拖动（G_AXIS / G_GROUND）是否已记过撤销；连续拖动只记一步，松手/下次按下复位 */
+    private boolean objectDragRecorded;
     private MeshData dragBase;
     private int[] dragVerts;
     private Vec3 dragDir;
@@ -99,13 +103,15 @@ public final class EditorView extends GLSurfaceView {
     private int boneDragIndex = -1;
     private Vec3 boneDragStart;
 
+    /**
+     * 一步撤销（v0.16 起为「场景快照式」）：整场景轻量快照 + 历史面板标签；网格/属性/增删共用同一套栈。
+     * 旧版只存 (objectId, mesh)；现在快照按 id 就地回填现有对象，旧测试的 undoMesh/redoMesh 语义保持。
+     */
     private static final class UndoEntry {
-        final int objectId;
-        final MeshData mesh;
+        final SceneModel.Snapshot state;
         final String label;
-        UndoEntry(int objectId, MeshData mesh, String label) {
-            this.objectId = objectId;
-            this.mesh = mesh;
+        UndoEntry(SceneModel.Snapshot state, String label) {
+            this.state = state;
             this.label = label;
         }
     }
@@ -301,43 +307,30 @@ public final class EditorView extends GLSurfaceView {
         return true;
     }
 
-    /** 撤销上一次网格改动（进 redo 栈，可以重做） */
+    /* ---------------------------------------------------------------- 场景撤销（v0.16） */
+
+    /**
+     * 撤销上一步场景改动（进 redo 栈，可以重做）：恢复物体增删/顺序、position/rotation/scale、
+     * color/material/texture/name、rest 网格与选中项；有骨架的物体自动重绑/刷新蒙皮。
+     * 方法名保留 undoMesh() 以兼容旧调用方与历史按钮；实际撤销的是「场景快照」。
+     */
     public boolean undoMesh() {
         if (undoStack.isEmpty()) return false;
         UndoEntry e = undoStack.remove(undoStack.size() - 1);
-        SceneObject o = model.byId(e.objectId);
-        if (o == null) return false;
-        redoStack.add(new UndoEntry(o.id, o.mesh, e.label));
-        o.mesh = e.mesh;
-        o.meshVersion++;
-        afterMeshTopologyChanged(o);   // 撤销/重做可能换掉拓扑：有骨架就重新 autoBind + 刷新蒙皮（v0.14）
-        o.type = SceneObject.TYPE_CUSTOM;
-        model.selectedId = o.id;
-        editState.objectId = o.id;
-        editState.clearSelection();
-        notifySelection();
-        notifyMeshEdited();
-        notifyEditState();
+        // 先把当前状态存进 redo 栈（标签沿用被撤销那一步的改动名），再恢复旧快照
+        redoStack.add(new UndoEntry(snapshotScene(), e.label));
+        restoreScene(e.state);
+        afterHistoryRestore();
         return true;
     }
 
-    /** 重做被撤销的一步 */
+    /** 重做被撤销的一步（标签沿用原改动名） */
     public boolean redoMesh() {
         if (redoStack.isEmpty()) return false;
         UndoEntry e = redoStack.remove(redoStack.size() - 1);
-        SceneObject o = model.byId(e.objectId);
-        if (o == null) return false;
-        undoStack.add(new UndoEntry(o.id, o.mesh, e.label));
-        o.mesh = e.mesh;
-        o.meshVersion++;
-        afterMeshTopologyChanged(o);   // 同上：重做按拓扑变化处理（v0.14）
-        o.type = SceneObject.TYPE_CUSTOM;
-        model.selectedId = o.id;
-        editState.objectId = o.id;
-        editState.clearSelection();
-        notifySelection();
-        notifyMeshEdited();
-        notifyEditState();
+        undoStack.add(new UndoEntry(snapshotScene(), e.label));
+        restoreScene(e.state);
+        afterHistoryRestore();
         return true;
     }
 
@@ -353,12 +346,245 @@ public final class EditorView extends GLSurfaceView {
         return out;
     }
 
+    /** 当前可撤销步数（v0.16，历史面板/测试用；上限 UNDO_LIMIT=40） */
+    public int undoCount() {
+        return undoStack.size();
+    }
+
+    /** 当前可重做步数（v0.16，历史面板/测试用） */
+    public int redoCount() {
+        return redoStack.size();
+    }
+
+    /**
+     * 记录一步场景撤销（v0.16）：在直接改 model / SceneObject 之前调用，把当前场景
+     * （物体增删与顺序、position/rotation/scale/color/material/texture/name、rest 网格、
+     * 选中项、nextId）整体入栈；label 显示在历史面板，null 按「编辑」。新改动清空重做栈。
+     * 动画模式下抓的是基础姿态（animBase），不会把播放/预览姿态写成正式姿态。
+     */
+    public void recordUndo(String label) {
+        pushSceneUndo(label);
+    }
+
+    /**
+     * 捕获当前场景快照但不入栈（v0.16）：给「编辑会话」用（如属性面板输入框：首次有效改动前
+     * 抓快照，失焦/回车/点别处/其他可撤销操作前再 commitUndoSnapshot 入栈，连续输入只记一步）。
+     * 返回的凭据是内部快照对象，只应原样交给 commitUndoSnapshot。
+     */
+    public Object captureUndoSnapshot() {
+        return snapshotScene();
+    }
+
+    /** 把 captureUndoSnapshot() 得到的快照作为一步撤销入栈；凭据不是本类快照时返回 false */
+    public boolean commitUndoSnapshot(Object token, String label) {
+        if (!(token instanceof SceneModel.Snapshot)) return false;
+        pushUndoEntry(new UndoEntry((SceneModel.Snapshot) token, undoLabel(label)));
+        return true;
+    }
+
+    /**
+     * 当前场景快照：物体/选中项/nextId。动画模式下 position/rotation/scale 记的是「基础姿态」
+     * （animBase），不是播放/预览的显示姿态 —— 否则退出动画后再撤销会把显示姿态写成正式姿态。
+     * rig/anim/rigAnim 共享引用：它们由 AnimHistory 与骨架操作负责，场景撤销不回退。
+     */
+    private SceneModel.Snapshot snapshotScene() {
+        SceneModel.Snapshot snap = model.snapshot();
+        if (animMode && animBase != null) {
+            for (int i = 0; i < snap.objects.size(); i++) {
+                SceneObject s = snap.objects.get(i);
+                float[] b = animBase.get(Integer.valueOf(s.id));
+                if (b != null && b.length >= 9) {
+                    s.position = new Vec3(b[0], b[1], b[2]);
+                    s.rotation = new Vec3(b[3], b[4], b[5]);
+                    s.scale = new Vec3(b[6], b[7], b[8]);
+                }
+            }
+        }
+        return snap;
+    }
+
+    /**
+     * 恢复场景快照（v0.16）：
+     *  - 按 id 就地回填现有 SceneObject 字段（保留对象引用：RigEditTest 持有的 o 仍有效）；
+     *  - 快照里有、当前没有的物体按轻量副本加回；当前有、快照里没有的移除；顺序按快照恢复；
+     *  - 恢复 selectedId 与 nextId；rest 网格变了就按现有逻辑 autoBind + 刷新蒙皮，
+     *    网格没变但有骨架也重算一次 skinnedMesh，保证撤销/重做后蒙皮是最新的；
+     *  - 动画模式下把变换写回 animBase（基础姿态），需要时重采样显示姿态；
+     *  - 现有对象的 rig/anim/rigAnim 不回填（由 AnimHistory / 骨架操作负责）；加回的物体
+     *    直接带快照里共享的骨架/轨道引用并刷新蒙皮；
+     *  - 恢复后选中项变了：清空建模面/点/边选择与旧轨道的动画键选择（与 requestSelect 对齐）。
+     */
+    private void restoreScene(SceneModel.Snapshot snap) {
+        if (snap == null) return;
+        boolean animActive = animMode && animBase != null;
+        int prevSelected = model.selectedId;
+        HashMap<Integer, SceneObject> current = new HashMap<Integer, SceneObject>();
+        for (int i = 0; i < model.objects.size(); i++) {
+            SceneObject o = model.objects.get(i);
+            if (o != null) current.put(Integer.valueOf(o.id), o);
+        }
+        ArrayList<SceneObject> next = new ArrayList<SceneObject>(snap.objects.size());
+        ArrayList<SceneObject> readded = new ArrayList<SceneObject>();
+        boolean animResample = false;
+        for (int i = 0; i < snap.objects.size(); i++) {
+            SceneObject s = snap.objects.get(i);
+            if (s == null) continue;
+            SceneObject o = current.remove(Integer.valueOf(s.id));
+            if (o == null) {
+                // 快照里缺失的物体：按轻量副本加回（mesh/texture/anim/rig 引用共享，蒙皮下面重算）
+                o = s.snapshotCopy();
+                o.skinnedMesh = null;
+                o.rigPoseVersion = 0;
+                readded.add(o);
+                next.add(o);
+                if (animActive) {
+                    putAnimBase(animBase, o, s);
+                    if (hasAnimTrack(o) || hasRigAnim(o)) animResample = true;
+                }
+            } else {
+                // 按 id 就地回填，保留对象引用
+                boolean meshChanged = applySnapshotFields(o, s);
+                next.add(o);
+                if (animActive) {
+                    float[] base = animBase.get(Integer.valueOf(o.id));
+                    if (base == null || base.length < 9) {
+                        // 进入动画模式后才出现的物体：补一份基础姿态，退出动画时也能还原
+                        putAnimBase(animBase, o, s);
+                        if (hasAnimTrack(o) || hasRigAnim(o)) animResample = true;
+                    } else if (!sameTransform(base, s)) {
+                        writeTransform(base, s);
+                        if (hasAnimTrack(o) || hasRigAnim(o)) animResample = true;
+                    }
+                    // 无动画轨的物体直接跟基础姿态走；有动画轨的留给 applyAnimAt 重采样，显示姿态不跳
+                    if (!hasAnimTrack(o)) {
+                        o.position = s.position;
+                        o.rotation = s.rotation;
+                        o.scale = s.scale;
+                    }
+                } else {
+                    o.position = s.position;
+                    o.rotation = s.rotation;
+                    o.scale = s.scale;
+                }
+                if (meshChanged) afterMeshTopologyChanged(o);
+                else if (o.rig != null && o.mesh != null) refreshRig(o);
+            }
+        }
+        // 当前有、快照里没有的物体（快照之后新增/复制/导入的）不再出现。
+        // 动画模式下顺手清掉它们的基础姿态记录：id 之后被新物体复用时不会串用旧基础姿态。
+        for (Integer removedId : current.keySet()) {
+            if (animActive) {
+                animBase.remove(removedId);
+                if (rigBase != null) rigBase.remove(removedId);
+            }
+        }
+        // 原地替换列表内容而不是 clear 成空表：GL 线程按索引遍历 model.objects，避免中间出现空洞/越界。
+        int oldSize = model.objects.size();
+        int newSize = next.size();
+        int common = Math.min(oldSize, newSize);
+        for (int i = 0; i < common; i++) model.objects.set(i, next.get(i));
+        if (newSize > oldSize) {
+            for (int i = oldSize; i < newSize; i++) model.objects.add(next.get(i));
+        } else if (newSize < oldSize) {
+            model.objects.subList(newSize, oldSize).clear();
+        }
+        model.setNextId(snap.nextId);
+        model.selectedId = snap.selectedId;
+        // 加回的物体：有骨架就按快照网格重新 autoBind + 刷新蒙皮（共享骨架可能已按别的拓扑绑定过）
+        for (int i = 0; i < readded.size(); i++) {
+            SceneObject o = readded.get(i);
+            if (o.rig != null && o.mesh != null) afterMeshTopologyChanged(o);
+        }
+        // 建模选中态跟着恢复后的选中物体走（与旧 undoMesh 一致：清面/点/边选择并指向选中项）
+        editState.objectId = model.selectedId;
+        editState.clearSelection();
+        // 选中物体变了：清掉属于旧轨道的动画键选择/骨骼下标（与 requestSelect 对齐）
+        if (prevSelected != model.selectedId) {
+            clearAnimSelection();
+            animKeyDragRecorded = false;
+            selectedBone = 0;
+            if (animTrackMode == TRACK_BONE && !canUseBoneTrack()) {
+                animTrackMode = TRACK_OBJECT;
+            }
+        }
+        if (animActive && animResample) applyAnimAt(animTime);
+    }
+
+    /**
+     * 把快照字段就地回填到现有对象；返回 rest 网格是否被替换（决定要不要 autoBind）。
+     * 不动 anim/rig/rigAnim。快照里 mesh==null 但当前已转成可编辑网格（ensureEditable 不在撤销栈里）时，
+     * 保留当前网格/类型，不把物体降回内置原语。
+     */
+    private boolean applySnapshotFields(SceneObject o, SceneObject s) {
+        o.name = s.name;
+        o.color = s.color;
+        o.material = s.material;
+        o.texture = s.texture;
+        o.textureName = s.textureName;
+        boolean meshChanged = false;
+        if (s.mesh != null) {
+            meshChanged = o.mesh != s.mesh;
+            o.mesh = s.mesh;
+            o.meshVersion = s.meshVersion;
+            o.type = s.type;
+        } else if (o.mesh == null) {
+            o.type = s.type;
+        }
+        return meshChanged;
+    }
+
+    /** 撤销/重做后统一收尾：请求重绘 + 通知界面（选中/网格/建模态）；测试里 listener/renderer 可能为空 */
+    private void afterHistoryRestore() {
+        requestRender();
+        notifySelection();
+        notifyMeshEdited();
+        notifyEditState();
+    }
+
+    private static boolean hasAnimTrack(SceneObject o) {
+        return o != null && o.anim != null && !o.anim.isEmpty();
+    }
+
+    private static boolean hasRigAnim(SceneObject o) {
+        return o != null && o.rig != null && o.mesh != null && o.rigAnim != null && !o.rigAnim.isEmpty();
+    }
+
+    /** 把快照 s 的变换写进 animBase 里该物体的 9 项基础姿态（没有就补一条） */
+    private static void putAnimBase(HashMap<Integer, float[]> base, SceneObject o, SceneObject s) {
+        float[] b = base.get(Integer.valueOf(o.id));
+        if (b == null || b.length < 9) {
+            b = new float[9];
+            base.put(Integer.valueOf(o.id), b);
+        }
+        writeTransform(b, s);
+    }
+
+    private static void writeTransform(float[] b, SceneObject s) {
+        b[0] = s.position.x;
+        b[1] = s.position.y;
+        b[2] = s.position.z;
+        b[3] = s.rotation.x;
+        b[4] = s.rotation.y;
+        b[5] = s.rotation.z;
+        b[6] = s.scale.x;
+        b[7] = s.scale.y;
+        b[8] = s.scale.z;
+    }
+
+    private static boolean sameTransform(float[] b, SceneObject s) {
+        return b != null && b.length >= 9
+                && b[0] == s.position.x && b[1] == s.position.y && b[2] == s.position.z
+                && b[3] == s.rotation.x && b[4] == s.rotation.y && b[5] == s.rotation.z
+                && b[6] == s.scale.x && b[7] == s.scale.y && b[8] == s.scale.z;
+    }
+
     /** 用画好的轮廓生成旋转体，落到地面上并选中 */
     public boolean createLathe(float[] radii, float[] heights) {
         if (radii == null || heights == null) return false;
         if (radii.length != heights.length || radii.length < 2) return false;
         MeshData md = EditMesh.lathe(radii, heights, 28);
         if (md.triangleCount() == 0) return false;
+        pushSceneUndo("旋转体");
         SceneObject o = model.addCustom(md);
         float[] b = md.bounds();
         o.position = new Vec3(0f, b[4] > b[1] ? -b[1] : 0f, 0f);
@@ -373,6 +599,7 @@ public final class EditorView extends GLSurfaceView {
     /** 导入的模型：落到原点并选中（解析在 io.ModelImporter 里做，这里只管放进场景） */
     public boolean addImportedMesh(MeshData mesh) {
         if (mesh == null || mesh.triangleCount() == 0) return false;
+        pushSceneUndo("导入模型");
         SceneObject o = model.addCustom(mesh);
         float[] b = mesh.bounds();
         o.position = new Vec3(0f, b[4] > b[1] ? -b[1] : 0f, 0f);
@@ -381,6 +608,28 @@ public final class EditorView extends GLSurfaceView {
         notifySelection();
         notifyMeshEdited();
         notifyEditState();
+        return true;
+    }
+
+    /**
+     * 导入带骨架的模型（v0.16，配合 ModelImporter.importRigged）：
+     * 普通网格导入成功后挂上 rig / rigAnim 并刷新蒙皮缓存；rig 为空时与旧 addImportedMesh(mesh) 等价。
+     * 权重/绑定由导入器生成（与 mesh 顶点一一对应，绑定姿态=rest），这里不再 autoBind，只刷新 skinnedMesh。
+     * 撤销快照在 pushSceneUndo("导入模型") 时抓的是导入前的场景，含 rig 的物体随撤销/重做整体恢复。
+     */
+    public boolean addImportedMesh(MeshData mesh, Skeleton rig, RigAnim anim) {
+        if (!addImportedMesh(mesh)) return false;
+        if (rig == null || rig.bones == null || rig.bones.isEmpty()) return true;
+        SceneObject o = model.selected();
+        if (o == null) return true;
+        o.rig = rig;
+        o.rigAnim = (anim != null && !anim.isEmpty()) ? anim : null;
+        o.rigPoseVersion = 0; // 新物体：从 0 开始，refreshRig 会递增到 1
+        refreshRig(o);
+        syncOverlayHints();
+        notifySelection();
+        notifyAnim();
+        requestRender();
         return true;
     }
 
@@ -459,9 +708,10 @@ public final class EditorView extends GLSurfaceView {
         }
     }
 
-    /** 把一份网格加进场景（更多原语、细分结果都走这里），自动选中并落地 */
+    /** 把一份网格加进场景（更多原语、细分结果都走这里），自动选中并落地；改动前记一步场景撤销 */
     public SceneObject addShape(MeshData mesh, String name) {
         if (mesh == null || mesh.triangleCount() == 0) return null;
+        pushSceneUndo(name != null && name.length() > 0 ? "添加 " + name : "添加物体");
         SceneObject o = model.addCustom(mesh);
         if (name != null && name.length() > 0) o.name = name;
         float[] b = mesh.bounds();
@@ -474,6 +724,11 @@ public final class EditorView extends GLSurfaceView {
         return o;
     }
 
+    /** addShape 的别名（v0.16）：把一份自定义网格加进场景并记一步场景撤销；name 可为空 */
+    public SceneObject addCustomMesh(MeshData mesh, String name) {
+        return addShape(mesh, name);
+    }
+
     /** 导出用的遍历接口 */
     public interface MeshVisitor {
         void visit(String name, MeshData mesh, Mat4 world);
@@ -482,6 +737,8 @@ public final class EditorView extends GLSurfaceView {
     /**
      * 遍历场景里每个物体的可导出网格。内置原语会先转成可编辑网格 ——
      * 反正导出之后用户也可能继续编辑它，转换不会丢东西。
+     * v0.16：带骨架的物体导出**当前姿态**（按 rig 现场蒙皮，不依赖缓存是否最新）；
+     * 没有骨架的物体照旧导出 rest 网格。坐标系不变（骨骼绑定在网格局部空间）。
      */
     public int visitExportMeshes(MeshVisitor visitor) {
         if (visitor == null) return 0;
@@ -491,17 +748,43 @@ public final class EditorView extends GLSurfaceView {
             if (o == null) continue;
             if (o.mesh == null && !ensureEditable(o)) continue;
             if (o.mesh == null || o.mesh.triangleCount() == 0) continue;
-            visitor.visit(o.name, o.mesh, o.matrix());
+            MeshData out = o.mesh;
+            if (o.rig != null && o.rig.bones.size() > 0) {
+                try {
+                    out = o.rig.deform(o.mesh);
+                } catch (Throwable ignored) {
+                    out = o.mesh; // 蒙皮失败退回 rest，不让导出整体失败
+                }
+            }
+            visitor.visit(o.name, out == null ? o.mesh : out, o.matrix());
             n++;
         }
         return n;
     }
 
+    /**
+     * 网格编辑入口用（保持旧签名与旧守卫）：改动前把场景快照入栈；
+     * o 为空或还没转成可编辑网格时不动撤销栈（调用方都先 ensureEditable 再 pushUndo）。
+     */
     private void pushUndo(SceneObject o, String label) {
         if (o == null || o.mesh == null) return;
-        undoStack.add(new UndoEntry(o.id, o.mesh, label == null ? "编辑" : label));
+        pushSceneUndo(label);
+    }
+
+    /** 把当前场景快照作为一步撤销入栈；新改动清空重做栈，超过 UNDO_LIMIT 丢最旧的 */
+    private void pushSceneUndo(String label) {
+        pushUndoEntry(new UndoEntry(snapshotScene(), undoLabel(label)));
+    }
+
+    private void pushUndoEntry(UndoEntry entry) {
+        if (entry == null) return;
+        undoStack.add(entry);
         while (undoStack.size() > UNDO_LIMIT) undoStack.remove(0);
         redoStack.clear(); // 新的改动会让"重做"失效
+    }
+
+    private static String undoLabel(String label) {
+        return label == null || label.length() == 0 ? "编辑" : label;
     }
 
     /* ---------------------------------------------------------------- 边拖动 */
@@ -582,6 +865,7 @@ public final class EditorView extends GLSurfaceView {
                 downX = lastX;
                 downY = lastY;
                 dragActive = false;
+                objectDragRecorded = false;
                 beginGesture(lastX, lastY);
                 return true;
             }
@@ -605,9 +889,12 @@ public final class EditorView extends GLSurfaceView {
             }
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_CANCEL: {
+                // 单指轻点（非拖动）收尾：先按当前手势判断是否点中关节，再统一清手势状态
+                if (action == MotionEvent.ACTION_UP) handleTap(e.getX(), e.getY());
                 gesture = G_NONE;
                 axisIndex = -1;
                 dragActive = false;
+                objectDragRecorded = false;
                 boneDragIndex = -1;
                 boneDragStart = null;
                 return true;
@@ -744,6 +1031,31 @@ public final class EditorView extends GLSurfaceView {
         return false;
     }
 
+    /**
+     * 单指轻点收尾（v0.16）：对象模式（非建模子模式）下，若点在当前选中带骨架物体的关节屏幕投影
+     * BONE_PICK_RADIUS_DP（24dp）内，选中最近骨骼（setSelectedBoneIndex）。
+     * 累计位移超过 DRAG_SLOP_DP 的拖动、双指缩放（ACTION_POINTER_DOWN 已把 gesture 置 G_NONE）、
+     * 建模子模式（点选/拖拽归顶点/面/边）都不触发；只认当前选中物体的关节，不误选别的物体。
+     * 命中后 setSelectedBoneIndex 走既有 onAnimationChanged 通知，再补一次 onSelectionChanged 刷新 UI。
+     */
+    private void handleTap(float x, float y) {
+        if (editState.inEditMode()) return; // 建模子模式：不抢网格点选/拖拽
+        // 只有单指对象手势收尾才可能点骨：转视角/拖物体/拖手柄/骨骼轨道拖骨；双指缩放收尾是 G_NONE
+        if (gesture != G_ORBIT && gesture != G_GROUND && gesture != G_AXIS && gesture != G_BONE) return;
+        float slop = DRAG_SLOP_DP * density();
+        float dx = x - downX;
+        float dy = y - downY;
+        if (dx * dx + dy * dy > slop * slop) return; // 拖动，不是 tap
+        if (renderer == null) return; // 未初始化 GL（测试/异常）兜底
+        SceneObject sel = model.selected();
+        if (!hasRig(sel)) return;     // 只对"有骨架物体"启用
+        int bi = pickBone(x, y);
+        if (bi < 0 || bi == selectedBone) return; // 没点中 / 已经是这根（含越界时按字段纠正）
+        setSelectedBoneIndex(bi);     // 夹取 + 清多选 + notifyAnim（onAnimationChanged）
+        notifySelection();            // 选中变化通知：状态栏/检查器/动画 UI 一起刷新
+        requestRender();
+    }
+
     private void handleMove(float x, float y, float dx, float dy) {
         if (gesture == G_BONE) {
             moveBone(x, y);
@@ -776,23 +1088,44 @@ public final class EditorView extends GLSurfaceView {
             float t = Picking.closestTOnLine(ray, axisOrigin, axisDir(axisIndex));
             if (Float.isNaN(t)) return;
             float delta = t - axisT0;
+            Vec3 next;
             if (axisIndex == 0) {
-                sel.position = new Vec3(round2(moveOrigin.x + delta), sel.position.y, sel.position.z);
+                next = new Vec3(round2(moveOrigin.x + delta), sel.position.y, sel.position.z);
             } else if (axisIndex == 1) {
-                sel.position = new Vec3(sel.position.x, round2(moveOrigin.y + delta), sel.position.z);
+                next = new Vec3(sel.position.x, round2(moveOrigin.y + delta), sel.position.z);
             } else {
-                sel.position = new Vec3(sel.position.x, sel.position.y, round2(moveOrigin.z + delta));
+                next = new Vec3(sel.position.x, sel.position.y, round2(moveOrigin.z + delta));
             }
+            applyObjectDragMove(sel, next);
             if (listener != null) listener.onObjectMoved();
         } else if (gesture == G_GROUND && groundStart != null && moveOrigin != null) {
             Vec3 p = Picking.rayPlaneY(ray, moveOrigin.y);
             if (p == null) return;
-            sel.position = new Vec3(
+            Vec3 next = new Vec3(
                     round2(moveOrigin.x + (p.x - groundStart.x)),
                     moveOrigin.y,
                     round2(moveOrigin.z + (p.z - groundStart.z)));
+            applyObjectDragMove(sel, next);
             if (listener != null) listener.onObjectMoved();
         }
+    }
+
+    /**
+     * 对象拖动落位（v0.16，G_AXIS / G_GROUND 共用）：真正改变位置前，若本次拖动还没记过撤销，
+     * 先把拖动前的场景快照入栈（连续拖动只记一步；在 ACTION_DOWN/UP 复位标志）。
+     * 动画模式下拖动只改显示姿态、退出动画会被还原，不记场景撤销（避免把预览姿态存进正式状态）。
+     * 返回是否真的改了位置。
+     */
+    private boolean applyObjectDragMove(SceneObject sel, Vec3 next) {
+        if (sel == null || next == null) return false;
+        Vec3 cur = sel.position;
+        if (cur.x == next.x && cur.y == next.y && cur.z == next.z) return false;
+        if (!animMode && !objectDragRecorded) {
+            pushSceneUndo("移动");
+            objectDragRecorded = true;
+        }
+        sel.position = next;
+        return true;
     }
 
     /**
@@ -1262,6 +1595,7 @@ public final class EditorView extends GLSurfaceView {
         if (mode == TRACK_BONE && !canUseBoneTrack()) return false;
         if (animTrackMode == mode) {
             if (mode == TRACK_BONE && (selectedBone < 0 || selectedBone >= selectedBoneCount())) selectedBone = 0;
+            syncOverlayHints(); // 下标被夹回 0 时同步给骨骼叠加层（v0.16）
             return true;
         }
         animTrackMode = mode;
@@ -2280,6 +2614,29 @@ public final class EditorView extends GLSurfaceView {
         return true;
     }
 
+    /* ---------------- 骨骼可视化 / 点选（v0.16，纯数学 helper 公开静态便于 JVM 测试） ---------------- */
+
+    /**
+     * 当前姿态下每根骨骼关节的网格局部坐标（公开静态，纯数学，供 JVM 测试与点选共用）：
+     * 绑定空间 restPos 经 Skeleton.boneMatrices() 的 M_i 变换（M_i * restPos_i）；下标与 bones 对齐。
+     * null/空骨架返回空数组；null 骨骼 / 非有限 restPos 按 0 兜底；boneMatrices 异常时退化为绑定姿态。
+     * 绘制端 OverlayRenderer.drawBones 用的是同一套数学，画出来的关节/骨链与点选严格一致。
+     */
+    public static Vec3[] boneJointPositions(Skeleton rig) {
+        return OverlayRenderer.boneJointPositions(rig);
+    }
+
+    /**
+     * 骨骼点选（公开静态，纯数学，供 JVM 测试与触摸共用）：把物体 o 当前姿态的关节经
+     * viewProj * o.matrix() 投到屏幕，返回屏幕距离 (x,y) 最近且在 tolerance 像素内的骨骼下标。
+     * 无命中 / 无骨架 / 参数非法返回 -1；跳过相机后方（w < 1e-6）、投影非有限与 null 骨骼；
+     * 只认关节圆点（与画出来的圆点一致），不认骨链线段；距离相同取下标小者；容差按 <= tolerance。
+     */
+    public static int pickBoneAt(SceneObject o, Mat4 viewProj, int viewW, int viewH,
+                                 float x, float y, float tolerance) {
+        return OverlayRenderer.pickBoneAt(o, viewProj, viewW, viewH, x, y, tolerance);
+    }
+
     /** 当前骨骼轨道对应的 BoneTrack（按选中物体 + selectedBoneIndex）；没有返回 null（不创建） */
     private BoneTrack currentBoneTrack() {
         SceneObject sel = model.selected();
@@ -2387,6 +2744,7 @@ public final class EditorView extends GLSurfaceView {
         animKeyDragRecorded = false;
         animHistory.clear();
         refreshRig(sel);
+        syncOverlayHints(); // 新骨架默认选中骨 0，立即同步给骨骼叠加层（rigSelected 不走 notify*）
         requestRender();
         return true;
     }
@@ -2690,6 +3048,7 @@ public final class EditorView extends GLSurfaceView {
         boneDragIndex = -1;
         boneDragStart = null;
         gesture = G_NONE;
+        objectDragRecorded = false;
         // 加载工程后按保存的静态姿态/骨架重算蒙皮，骨架示例与旧工程都立刻生效（v0.14）
         refreshAllRigs();
         requestRender();
@@ -2771,10 +3130,14 @@ public final class EditorView extends GLSurfaceView {
 
     /* ---------------------------------------------------------------- 通知 */
 
-    /** 骨骼轨道时让渲染器隐藏三轴手柄；只在有 listener 通知时同步，测试里 renderer 可能为 null */
+    /**
+     * 同步渲染端辅助层状态：骨骼轨道时隐藏三轴手柄；把当前选中骨下标给骨骼叠加层（v0.16）。
+     * 只在有 listener 通知时同步，测试里 renderer 可能为 null。
+     */
     private void syncOverlayHints() {
         if (renderer == null) return;
         renderer.hideGizmo = animMode && animTrackMode == TRACK_BONE;
+        renderer.setSelectedBoneIndex(selectedBoneIndex());
     }
 
     private void notifySelection() {
@@ -2891,6 +3254,13 @@ public final class EditorView extends GLSurfaceView {
 
     private SceneObject pickAt(float x, float y) {
         return Picking.pick(model, renderer.viewProj(), renderer.viewW, renderer.viewH, x, y);
+    }
+
+    /** 当前选中物体在屏幕 (x,y) 附近（BONE_PICK_RADIUS_DP × density 像素内）的最近骨骼；没有/未就绪返回 -1 */
+    private int pickBone(float x, float y) {
+        if (renderer == null) return -1;
+        return pickBoneAt(model.selected(), renderer.viewProj(), renderer.viewW, renderer.viewH,
+                x, y, BONE_PICK_RADIUS_DP * density());
     }
 
     private static float distance(MotionEvent e) {
